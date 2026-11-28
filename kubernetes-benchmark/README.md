@@ -28,8 +28,10 @@ cargo run --locked --manifest-path kubernetes-benchmark/Cargo.toml -- \
 | `duration_s` | Duration of the local workload in seconds, before queue drain and grace. |
 | `with_fault`, `failure_time_s` | Whether replica 0 crashes and when, in seconds after workload start. If enabled, the time must be positive and smaller than `duration_s`. A false flag disables the crash even if a time is provided. If the flag is omitted, a configured non-null time enables the crash. |
 
-The base supplies unmodified launch settings such as grace time, image,
-and operation mix. The runner discovers JSON files recursively, runs
+The base supplies launch settings such as grace time, image,
+operation mix, and the queue and recovery limits in `replica_settings`.
+Each generated config carries those limits. Omitted limits use the launcher
+defaults. The runner discovers JSON files recursively, runs
 them in sorted order, and saves a result directory per trial plus
 `suite.tsv`. After a regular trial failure it continues with later
 trials and returns nonzero when any trial failed.

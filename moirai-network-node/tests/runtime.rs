@@ -374,16 +374,42 @@ fn configuration_validates_ids_timers_and_legacy_launcher_fields() {
     parsed.validate().unwrap();
     assert_eq!(parsed.event_timeout_ms.get(), 42);
     assert_eq!(parsed.noop_interval_ms.unwrap().get(), 1000);
+    assert_eq!(parsed.broadcast_channel_capacity.get(), 64);
+    assert_eq!(parsed.broadcast_pending_capacity.get(), 64);
+    assert_eq!(parsed.recovery_queue_capacity.get(), 16);
+    assert_eq!(parsed.recovery_max_events.get(), 128);
+    assert_eq!(parsed.recovery_max_bytes.get(), 256 * 1024);
     for (field, value) in [
         ("replica_id", json!(65536)),
         ("noop_interval_ms", json!(0)),
         ("pull_interval_ms", json!(0)),
         ("http_optimistic_limit", json!(0)),
         ("http_consistent_limit", json!(0)),
+        ("broadcast_channel_capacity", json!(0)),
+        ("broadcast_pending_capacity", json!(0)),
+        ("recovery_queue_capacity", json!(0)),
+        ("recovery_max_events", json!(0)),
+        ("recovery_max_bytes", json!(0)),
     ] {
         let mut invalid = legacy.clone();
         invalid[field] = value;
         assert!(serde_json::from_value::<Config>(invalid).is_err());
+    }
+    for (field, maximum) in [
+        ("broadcast_channel_capacity", 65_536),
+        ("broadcast_pending_capacity", 65_536),
+        ("recovery_queue_capacity", 65_536),
+        ("recovery_max_events", 65_536),
+        ("recovery_max_bytes", MAX_FRAME_BYTES),
+    ] {
+        let mut invalid = legacy.clone();
+        invalid[field] = json!(maximum + 1);
+        assert!(
+            serde_json::from_value::<Config>(invalid)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
     let duplicate = config(2, &[2, 2], None);
     // The helper omits self IDs; construct an explicitly invalid membership.

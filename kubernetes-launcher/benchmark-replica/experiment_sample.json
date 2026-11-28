@@ -6,6 +6,11 @@
   "replica_settings": {
     "pull_interval_ms": 500,
     "pull_peer_count": 1,
+    "broadcast_channel_capacity": 64,
+    "broadcast_pending_capacity": 256,
+    "recovery_queue_capacity": 16,
+    "recovery_max_events": 128,
+    "recovery_max_bytes": 262144,
     "noop_interval_ms": 300,
     "event_timeout_ms": 1000
   },
@@ -21,12 +26,12 @@
   "sample_interval_ms": 1000,
   "network_interface": "eth0",
   "network_limit": {
-    "rate_kbit_s": 10000,
+    "rate_kbit_s": 1000,
     "burst_bytes": 32768,
     "latency_ms": 100,
     "tools_image": "moirai-network-tools:dev"
   },
-  "grace_s": 5,
+  "grace_s": 3,
   "startup_timeout_s": 180,
   "drain_timeout_s": 120,
   "fault_after_s": null

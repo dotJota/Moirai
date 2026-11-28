@@ -43,8 +43,8 @@ peer ports are derived by adding one to each configured replication port. See it
 One owner thread holds the core `Replica<L, Tcsb<L::Update>>`. Each iteration
 processes incoming network messages and bounded client work, sends periodic
 pulls/idle no-ops, resolves commitment waits, and optionally samples log memory.
-There are no locks around the replica, background oracle workers, connectivity
-maps, operation-history endpoints, or pause/resume controls.
+The replica state stays on the owner thread. Each TCP connection has its own
+writer thread, and the owner handles nonblocking reads and queue submission.
 
 | Module | Responsibility |
 | --- | --- |
@@ -59,10 +59,10 @@ maps, operation-history endpoints, or pause/resume controls.
 HTTP workers wait for replies independently. Updates and reads that wait for
 commitment share the consistent worker limit (`http_consistent_limit`). Weak
 updates and local reads share the optimistic worker limit
-(`http_optimistic_limit`). Both limits default to 64. The client request queue
-is bounded at 256, and the node also caps pending commitment waits at
-`http_consistent_limit`. Health probes have separate capacity. An overloaded
-or stopped API returns a failure status.
+(`http_optimistic_limit`). Both limits default to 64. The owner request queue
+reserves 256 slots each for updates and administrative requests. The node caps
+pending commitment waits at `http_consistent_limit`. Health probes have separate
+HTTP worker capacity. An overloaded or stopped API returns a failure status.
 Health requests also pass through the owner loop, making Kubernetes probes
 check that the replica loop is responding.
 
@@ -105,7 +105,9 @@ nonblocking. Use `broadcast` for new commands so they are both locally applied
 and pushed to peers; calling the core `send` method directly only applies them
 locally. `replica_mut`, `transport_mut`, and the application commitment predicate
 allow integration with other log/protocol implementations. `tick()` embeds one
-iteration in an external loop without starting HTTP. `handle()` returns a
+iteration in an external loop without starting HTTP. Embedded client workloads
+should call `client_admission_open()` before dequeuing each operation.
+`handle()` returns a
 thread-safe client handle; `handle.stop()` ends `run` cooperatively and resolves
 pending requests. A hook error also stops the run and resolves pending requests.
 The `vanilla_set` and `commit_set` examples use `run(None)`: the core handles
@@ -126,7 +128,9 @@ Implement `Transport::send(peer, Arc<[u8]>)` and `Transport::poll()` and use
 complete byte payloads. It must perform bounded work, preserve partial I/O, and
 either queue an entire message or reject it. TCP additionally verifies the wire
 version and full static member list during connection setup. Other adapters must
-provide the same identity/membership agreement. No oracle interface is required.
+provide the same identity/membership agreement. Adapters can override
+`send_broadcast`, `send_recovery`, and `blocks_admission` to implement the same
+queue policy. Their default methods use `send` and keep admission open.
 Creek's consensus worker accepts a separate `Transport + Send + 'static` via
 `Creek::spawn(transport, worker_config)`, while the causal transport stays on
 the replica owner thread.
@@ -142,6 +146,11 @@ the replica owner thread.
   "peers": [{"replica_id": 2, "replica_name": "b", "address": "127.0.0.1:19003"}],
   "pull_interval_ms": 500,
   "pull_peer_count": 1,
+  "broadcast_channel_capacity": 64,
+  "broadcast_pending_capacity": 64,
+  "recovery_queue_capacity": 16,
+  "recovery_max_events": 128,
+  "recovery_max_bytes": 262144,
   "noop_interval_ms": 1000,
   "event_timeout_ms": 10000,
   "request_timeout_ms": 25000,
@@ -180,10 +189,9 @@ throughput guarantee for these defaults.
 
 - **Pulls:** every `pull_interval_ms`, request missing events from up to
   `pull_peer_count` peers, rotating fairly through the peer list. Zero peers
-  disables periodic pulls. A pull transmits the current vector clock and buffered
-  event exceptions; replies contain missing history, split into bounded frames.
-  Empty replies are suppressed. Disconnected/full peer queues are skipped and
-  subsequent pulls repair dropped pushes and replies.
+  disables periodic pulls. Each pull sends the delivered vector clock and an
+  empty exception list, so request size depends on membership. The receiver
+  handles duplicate events from retries.
 - **Idle no-ops:** after `noop_interval_ms` without a client update, emit a normal
   replicated no-op, then repeat at that interval until client updates resume.
   Client updates reset the deadline, including rejected updates. Reads, incoming
@@ -255,15 +263,69 @@ vote, partial flag, and option presence. A present reference adds only its
 compact origin and sequence fields. Do not use serde `skip_serializing_if` on
 binary payload fields, since positional binary decoding needs their tags.
 
-Frames are capped at 1 MiB. Each connection's output is bounded by 256 frames
-and 4 MiB; broadcasts share immutable payload allocations across connections.
-Partial reads/writes survive loop iterations. A poll makes at most one outgoing
-connection attempt, with a 10 ms timeout; retries for that peer wait 500 ms.
+Frames are capped at 1 MiB. Broadcasts share immutable payloads across peers.
+The writer finishes the length prefix and payload before selecting another
+frame, preserving the byte offset across short writes. Completion means the
+local socket accepted the bytes. A poll makes at most one outgoing connection
+attempt, with a 10 ms timeout. Retries for that peer wait 500 ms.
 Oversized local events are preflighted before application. Normal `prepare`
 implementations should be pure; if a subsequent encode fails after application,
 the HTTP result records that the update was applied.
 
-Queued messages are discarded on disconnect and are repaired by later pulls.
+### Admission and recovery
+
+| Setting | Default | Limit |
+| --- | ---: | --- |
+| `broadcast_channel_capacity` | 64 | Frames per peer in the writer channel |
+| `broadcast_pending_capacity` | 64 | Frames per peer pending on the owner |
+| `recovery_queue_capacity` | 16 | Pull or response frames per peer in the writer channel |
+| `recovery_max_events` | 128 | Events per response |
+| `recovery_max_bytes` | 262144 | Serialized payload bytes per response, with the singleton exception below |
+
+The four frame and event limits accept values from 1 to 65536. The byte
+budget accepts values from 1 to 1048576. These settings are optional.
+
+When the broadcast channel fills, the owner appends to the peer's pending
+FIFO. New broadcasts join the tail while that FIFO has entries. Every poll
+offers up to 16 pending frames per peer and stops at the first full channel for
+that peer. A full pending FIFO skips the push for that peer. The event keeps
+its sequence number and remains available for recovery.
+
+With `n` replicas including the local one and majority `q = floor(n/2) + 1`,
+a peer blocks admission when its broadcast FIFO has pending entries or its
+writer is unavailable. At `n - q + 1` blocking peers (rounded-up half the
+membership), the owner pauses client dequeue. Admission resumes as soon as
+the count falls below that threshold. A solo replica always admits work.
+Network reception, commitment, recovery, administrative requests and
+protocol no-ops continue during a pause. Timestamp-stability commitment still
+requires progress from every member.
+
+A single writer alternates broadcast and recovery frames whenever both classes
+are ready. It uses the available class when the other is empty. A full
+recovery channel rejects new traffic for a later pull, and a pull already
+queued for the same peer can absorb another unsent request. The owner retains
+one incoming pull per peer and processes up to four per tick.
+
+A response takes one snapshot of the responder's delivered clock. It selects
+only events whose complete clocks fit under that snapshot. Selection
+interleaves origins in sequence order, and the starting origin rotates on
+each pull from a peer. Each request's delivered clock determines the missing
+ranges. A response sends at most one frame. If its first event alone exceeds
+the configured byte budget, it sends that event as a singleton up to the hard
+1 MiB limit. If the batch clock would push it past the hard limit, the writer
+sends the original event format on the recovery channel.
+
+Disconnecting cancels the old writer and discards its in-flight frame,
+channels and pending FIFO. A replacement connection starts with a fresh
+handshake and empty queues. Periodic pulls repair gaps from retained history.
+Bounded transmission queues do not bound retained history when commitment or
+causal stability stops.
+
+`TcpTransport::peer_diagnostics` and `TcpTransport::diagnostics` expose the
+current broadcast pending depth and cumulative skipped pushes, failed recovery
+enqueues, connection failures and writer failures. `Node::client_admission_pauses`
+counts transitions into the paused state.
+
 There is no persistent storage, state transfer, dynamic membership, encryption,
 or authentication. Use trusted peers. A replica that loses its in-memory state
 cannot recover history already pruned at every donor. TCP reliability alone does
@@ -298,6 +360,7 @@ cargo test --manifest-path moirai-network-node/Cargo.toml --doc --offline
 ```
 
 Tests cover compact optional metadata, resolver order translation, causal
-buffering/duplicates, pull repair and frame splitting, idle timers, commitment
+buffering and duplicates, bounded repair under causal backlog, idle timers, commitment
 waits/timeouts, majority progress after leader loss, protocol callbacks,
-shutdown, HTTP concurrency, partial TCP frames, queue bounds, and reconnection.
+HTTP concurrency, FIFO backpressure, writer fairness, partial TCP frames,
+shutdown and reconnection.

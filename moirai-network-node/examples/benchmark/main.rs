@@ -1,12 +1,11 @@
 //! Run with cargo run --manifest-path moirai-network-node/Cargo.toml --example benchmark.
-mod commit_set_benchmark;
-//mod commit_btree_set_benchmark;
+// Select commit_btree_set_benchmark.rs here to use the B-tree log.
 mod control;
 mod measurement;
+#[path = "commit_set_benchmark.rs"]
+mod replica;
 mod workload;
 
 fn main() -> std::io::Result<()> {
-    commit_set_benchmark::main()
-    // Uncomment (and comment the above line) to run btree_set benchmark
-    //commit_btree_set_benchmark::main()
+    replica::main()
 }

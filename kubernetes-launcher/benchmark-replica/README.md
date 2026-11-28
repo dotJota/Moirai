@@ -49,7 +49,7 @@ with `restartPolicy: Never`. The launcher verifies the exit and waits
 for the surviving replicas. It retains the crashed replica's records
 through its last periodic sample. The configured commitment quorum or
 membership still applies. A run can finish with pending updates, such as
-after an timestamp-stability participant fails.
+after a timestamp-stability participant fails.
 
 The experiment JSON controls the replica count, protocol, image, TCP
 pull and idle timing, event-oracle timeout, workload composition and
@@ -58,6 +58,10 @@ deadlines, grace period and optional crash time. Change the interface
 if your cluster uses a Pod interface other than `eth0`. Interface
 byte counters include background traffic on that interface, including
 readiness probes and protocol traffic during the measured interval.
+The optional queue capacities and recovery budgets in `replica_settings` pass
+through to each replica JSON. Omitted fields use the network-node defaults.
+The [network-node configuration](../../moirai-network-node/README.md#admission-and-recovery)
+covers validation, scheduling, and the admission threshold.
 The headless Service publishes TCP port 19001 for causal replication and,
 in Creek runs, TCP port 19002 for consensus. Creek derives the consensus
 port by adding one to each replica's causal port. The admin server

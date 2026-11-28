@@ -25,10 +25,116 @@ generator samples independent exponential interarrival delays with mean
 scheduled in a run varies around `duration_s * rate_per_replica`. Arrivals
 more than 1 ms late are counted as missed, while arrivals presented to a
 full queue are dropped. The completion record reports both counters.
-The replica drains the local queue until it is empty or 2 ms have
-elapsed. With a backlog, it immediately services TCP, commitment and
-sampling before resuming the workload. When caught up, it uses the
-existing 2 ms polling sleep.
+The replica drains the local queue until it is empty, 2 ms have elapsed,
+or broadcast backpressure pauses admission. It checks admission before each
+dequeue. TCP polling, commitment, recovery, admin requests, idle no-ops and
+sampling continue while admission is paused. The producer continues to offer
+operations to the bounded local queue. A full local queue contributes to the
+existing `queue_full` counter. Samples include `network_diagnostics` with
+outgoing queue and failure counters and the number of admission pauses.
+See the [network-node configuration](../../README.md#admission-and-recovery)
+for defaults and the majority threshold.
+
+## Per-peer network diagnostics
+
+Periodic and final `benchmark_sample` records include the existing
+`network_diagnostics.outgoing` and `client_admission_pauses` fields and a
+`network_diagnostics.peers` array sorted by peer ID. Each configured remote
+replica has an entry, including when disconnected. Entries cover the causal
+transport, identified by `traffic_plane: "causal"`. Creek owns its consensus
+transport on a separate worker and its sockets are outside this sampling path.
+
+An illustrative entry from `network_diagnostics.peers`:
+
+```json
+{
+  "peer_id": 3,
+  "traffic_plane": "causal",
+  "connected": true,
+  "connection_generation": 2,
+  "broadcast_pending_depth": 7,
+  "broadcast_skipped_pushes": 12,
+  "recovery_enqueue_failures": 2,
+  "connection_failures": 1,
+  "worker_failures": 0,
+  "broadcast_frames_accepted": 830,
+  "recovery_frames_accepted": 19,
+  "broadcast_payload_bytes_accepted": 18400,
+  "recovery_payload_bytes_accepted": 2100,
+  "socket_bytes_accepted": 23928,
+  "write_would_block": 24,
+  "writability_wait_ns": 98000000,
+  "max_writability_wait_ns": 47000000,
+  "broadcast_channel_depth": 64,
+  "recovery_channel_depth": 2,
+  "oldest_broadcast_age_ns": 52000000,
+  "oldest_recovery_age_ns": 20000000,
+  "active_frame": {"traffic_class": "broadcast", "age_ns": 52000000, "remaining_bytes": 81},
+  "waiting_for_writability": true,
+  "current_writability_wait_ns": 47000000,
+  "tcp": {
+    "send_queue_bytes": 2800,
+    "not_sent_bytes": 1400,
+    "unacked_segments": 1,
+    "total_retransmissions": 3,
+    "smoothed_rtt_us": 900,
+    "rtt_variation_us": 150,
+    "congestion_window_segments": 10,
+    "sender_mss_bytes": 1400,
+    "local_receive_space_bytes": 65536
+  }
+}
+```
+
+- `connected` is a gauge. `connection_generation` starts at zero and increases
+  on each established connection. It keeps its last value when disconnected.
+- The pending and channel depths are frame gauges. Oldest ages cover pending,
+  channel and active frames of their class, timed from first submission with
+  a monotonic clock. Empty ages are null. `active_frame` is null when idle.
+  Its class can also be `handshake`. Its remaining byte count includes any
+  unwritten part of the four-byte prefix.
+- Skipped pushes, recovery enqueue failures, connection failures and worker
+  failures are cumulative per peer. Writer counters also accumulate across
+  established connections within the process. Traffic on handshakes that
+  never become the selected connection is outside the writer totals.
+- Frame counters advance after a complete frame reaches the local socket.
+  Class payload-byte counters count successful writes to serialized payloads,
+  including partial payload writes. The total socket-byte count includes both
+  classes, length prefixes and handshake writes. Socket acceptance precedes
+  remote receipt, causal delivery and commitment.
+- `write_would_block` counts socket write calls returning WouldBlock.
+  `writability_wait_ns` and `max_writability_wait_ns` include an ongoing wait
+  as of the sample. Idle channel waits are excluded. An ongoing blocked
+  writer can show a growing `current_writability_wait_ns` and active frame
+  age while accepted frames and bytes stay flat. The current wait is null
+  outside a socket wait.
+- Linux `send_queue_bytes` uses TIOCOUTQ and includes both bytes still to
+  transmit and transmitted bytes awaiting ACK. `not_sent_bytes` uses
+  SIOCOUTQNSD and covers only bytes still to transmit. TCP_INFO reports
+  unacknowledged segments, connection-lifetime retransmitted segments,
+  smoothed RTT and variation in microseconds, congestion window in segments,
+  and sender MSS in bytes. Local receive space is the receive-side TCP
+  sizing estimate in bytes. It does not measure the peer's advertised window.
+  TCP values are connection-local and a reconnect starts fresh. Missing
+  fields are null. The whole TCP object is null for disconnected peers and
+  on platforms without these probes.
+
+Divide the change in an accepted-byte counter by elapsed sample seconds to
+get bytes per second for a peer. Divide the change in `writability_wait_ns`
+by the change in sample `elapsed_ns` to estimate the blocked-time fraction.
+The cumulative duration already includes the current wait. Compare TCP
+counter deltas only within the same connection generation.
+
+Each writer's queue and progress counters are copied together. Peers and
+kernel probes are sampled sequentially, so their values can reflect slightly
+different instants. Writes update userspace counters after the syscall
+returns. Kernel queue bytes describe a separate backlog from the application
+queues. Both can change before the sample is emitted.
+
+To corroborate Linux counters manually, run `ss -tin` and
+`tc -s qdisc show dev eth0` in the replica's network namespace. In Kubernetes,
+use a container in the same Pod with those tools and any permissions needed
+to inspect the namespace. Replace `eth0` with the configured interface.
 
 ## Run one replica on Linux
 

@@ -13,5 +13,10 @@
     "event_timeout_ms": 10000,
     "pull_interval_ms": 500,
     "pull_peer_count": 1,
+    "broadcast_channel_capacity": 64,
+    "broadcast_pending_capacity": 64,
+    "recovery_queue_capacity": 16,
+    "recovery_max_events": 128,
+    "recovery_max_bytes": 262144,
     "replica_name": "b"
 }

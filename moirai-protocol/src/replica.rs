@@ -18,14 +18,13 @@ use std::fmt::{Debug, Display};
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 
-#[cfg(feature = "test_utils")]
-use crate::broadcast::tcsb::Tcsb;
 use crate::{
     broadcast::{
         internalizer::Interner,
         message::{BatchMessage, EventMessage, SinceMessage},
-        tcsb::IsTcsb,
+        tcsb::{IsTcsb, Recovery, Tcsb},
     },
+    clock::version_vector::Version,
     data_type::query::QueryOperation,
     event::Event,
     state::{
@@ -69,7 +68,7 @@ where
     fn since(&self) -> SinceMessage;
     /// Send a command to the network. Returns the message to be sent, or `None` if the command is not enabled.
     fn send(&mut self, cmd: Self::Command) -> Result<EventMessage<Self::Payload>, L::Rejection>;
-    /// Return a batch message containing all events causally after the given version.
+    /// Return a batch of eligible retained events after the given version.
     fn pull(&mut self, since: SinceMessage) -> BatchMessage<Self::Payload>;
     // TODO: add a method for state transfer
     /// Query the current state of the replica with the given query operation.
@@ -219,6 +218,21 @@ where
             tcsb: T::new(idx, interner),
             state,
         }
+    }
+}
+
+impl<L> Replica<L, Tcsb<L::Update>>
+where
+    L: IsLog,
+{
+    /// The vector clock of causally delivered events.
+    pub fn delivered_version(&self) -> &Version {
+        self.tcsb.delivered_version()
+    }
+
+    /// Borrow missing events covered by a snapshot of the delivered clock.
+    pub fn recovery(&mut self, since: SinceMessage) -> Recovery<'_, L::Update> {
+        self.tcsb.recovery(since)
     }
 }
 

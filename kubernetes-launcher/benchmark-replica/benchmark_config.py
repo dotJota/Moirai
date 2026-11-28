@@ -9,6 +9,13 @@ REPLICA_PORT = 19001
 CREEK_PORT = REPLICA_PORT + 1
 PROTOCOLS = ("timestamp", "commit", "creek")
 ADMIN_PORT = 8081
+REPLICA_LIMITS = {
+    "broadcast_channel_capacity": (64, 65_536),
+    "broadcast_pending_capacity": (64, 65_536),
+    "recovery_queue_capacity": (16, 65_536),
+    "recovery_max_events": (128, 65_536),
+    "recovery_max_bytes": (256 * 1024, 1024 * 1024),
+}
 
 
 def canonical_protocol(name):
@@ -68,10 +75,16 @@ def validate(config):
     integer(config, "startup_timeout_s", 1, 86_400)
     integer(config, "drain_timeout_s", 1, 86_400)
     settings = config["replica_settings"]
-    keys(settings, {"pull_interval_ms", "pull_peer_count", "noop_interval_ms", "event_timeout_ms"})
+    if not isinstance(settings, dict):
+        raise ValueError("replica_settings must be a JSON object")
+    settings = {**{name: default for name, (default, _) in REPLICA_LIMITS.items()}, **settings}
+    keys(settings, {"pull_interval_ms", "pull_peer_count", "noop_interval_ms", "event_timeout_ms"}
+         | REPLICA_LIMITS.keys())
     for key in ("pull_interval_ms", "noop_interval_ms", "event_timeout_ms"):
         integer(settings, key, 1, 86_400_000)
     integer(settings, "pull_peer_count", 1, 65_535)
+    for key, (_, maximum) in REPLICA_LIMITS.items():
+        integer(settings, key, 1, maximum)
     workload = config["workload"]
     keys(workload, {
         "rate_per_replica", "duration_s", "query_percent", "add_percent",
@@ -88,7 +101,7 @@ def validate(config):
         if replicas < 2:
             raise ValueError("fault injection requires at least two replicas")
         integer(config, "fault_after_s", 1, duration - 1)
-    return {**config, "protocol": protocol}
+    return {**config, "protocol": protocol, "replica_settings": settings}
 
 
 def pod_name(replica_id):

@@ -6,13 +6,18 @@ use moirai_protocol::{
         internalizer::{Interner, Resolver},
         message::{BatchMessage, EventMessage, SinceMessage},
         since::Since,
+        tcsb::Recovery,
     },
     clock::version_vector::Version,
     event::{Event, id::EventId, lamport::Lamport},
     replica::{ReplicaId, ReplicaIdx},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::Arc,
+};
 
 pub(crate) enum Incoming<P> {
     Event(EventMessage<P>),
@@ -51,6 +56,11 @@ enum Payload<P> {
     },
 }
 
+// Bincode encodes the enum discriminant before the variant fields.
+const EVENT_TAG: u32 = 0;
+const BATCH_TAG: u32 = 1;
+const PULL_TAG: u32 = 2;
+
 pub(crate) struct Codec {
     resolver: Resolver,
     indices: BTreeMap<ReplicaId, u16>,
@@ -61,12 +71,41 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn format() -> impl bincode::config::Config {
-    // Varints keep small counters/IDs compact. None is a one-byte presence tag,
-    // with no placeholder bytes for the absent value.
-    bincode::config::standard().with_limit::<MAX_FRAME_BYTES>()
+    // The decoder charges integers by their fixed width even when a varint
+    // uses one byte. Allow that overhead while separately enforcing the hard
+    // limit on the input slice and on all encoded frames.
+    bincode::config::standard().with_limit::<{ 16 * MAX_FRAME_BYTES }>()
+}
+
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    full: bool,
+}
+
+impl io::Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.full = true;
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Codec {
+    pub fn is_pull(bytes: &[u8]) -> bool {
+        matches!(
+            bincode::decode_from_slice(bytes, format()),
+            Ok((PULL_TAG, _))
+        )
+    }
+
     pub fn new(members: impl IntoIterator<Item = u16>) -> Self {
         let mut ids: Vec<_> = members.into_iter().collect();
         ids.sort_unstable();
@@ -142,78 +181,112 @@ impl Codec {
     }
 
     fn encode<P: Serialize>(&self, payload: &Payload<P>) -> io::Result<Arc<[u8]>> {
-        let bytes = bincode::serde::encode_to_vec(payload, format()).map_err(io::Error::other)?;
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replica message exceeds the frame limit",
-            ));
-        }
-        Ok(bytes.into())
+        let mut frame = FrameBuffer {
+            bytes: Vec::new(),
+            limit: MAX_FRAME_BYTES,
+            full: false,
+        };
+        bincode::serde::encode_into_std_write(payload, &mut frame, format()).map_err(|error| {
+            if frame.full {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replica message exceeds the frame limit",
+                )
+            } else {
+                io::Error::other(error)
+            }
+        })?;
+        Ok(frame.bytes.into())
     }
 
     pub fn encode_event<P: Serialize>(&self, event: &Event<P>) -> io::Result<Arc<[u8]>> {
         self.encode(&Payload::Event(self.event(event)?))
     }
 
-    pub fn encode_pull(&self, since: &SinceMessage) -> io::Result<Arc<[u8]>> {
-        let except = since
-            .since()
-            .except()
-            .iter()
-            .map(|id| {
-                Ok(Id {
-                    origin: *self
-                        .indices
-                        .get(id.origin_id())
-                        .ok_or_else(|| invalid("unknown event origin"))?,
-                    seq: id.seq(),
-                })
-            })
-            .collect::<io::Result<_>>()?;
+    pub fn encode_pull(&self, delivered: &Version) -> io::Result<Arc<[u8]>> {
+        // Duplicate repair is safe. Omitting the exceptions bounds the request
+        // by membership and avoids walking the causal inbox on every pull.
         self.encode(&Payload::<()>::Pull {
-            version: self.clock(since.since().version())?,
-            except,
+            version: self.clock(delivered)?,
+            except: Vec::new(),
         })
     }
 
-    pub fn encode_batch<P: Serialize>(
+    pub fn encode_recovery<P: Serialize>(
         &self,
-        batch: &BatchMessage<P>,
-    ) -> io::Result<Vec<Arc<[u8]>>> {
-        let version = self.clock(batch.batch().version())?;
-        let mut frames = Vec::new();
-        self.split_batch(batch.batch().events(), &version, &mut frames)?;
-        Ok(frames)
-    }
-
-    fn split_batch<P: Serialize>(
-        &self,
-        events: &[Event<P>],
-        version: &Clock,
-        frames: &mut Vec<Arc<[u8]>>,
-    ) -> io::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let payload = Payload::Batch {
-            version: version.clone(),
-            events: events
-                .iter()
-                .map(|e| self.event(e))
-                .collect::<io::Result<_>>()?,
-        };
-        match self.encode(&payload) {
-            Ok(frame) => frames.push(frame),
-            Err(_) if events.len() > 1 => {
-                let (left, right) = events.split_at(events.len() / 2);
-                self.split_batch(left, version, frames)?;
-                self.split_batch(right, version, frames)?;
+        recovery: &Recovery<'_, P>,
+        first_origin: usize,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> io::Result<Option<Arc<[u8]>>> {
+        let version = recovery.version();
+        let members = version.resolver().len();
+        let mut origins: VecDeque<_> = (0..members)
+            .map(|offset| recovery.events(ReplicaIdx((first_origin + offset) % members)))
+            .collect();
+        let events = std::iter::from_fn(|| {
+            while let Some(mut origin) = origins.pop_front() {
+                if let Some(event) = origin.next() {
+                    origins.push_back(origin);
+                    return Some(event);
+                }
             }
-            // A single event may fit without the batch's additional clock.
-            Err(_) => frames.push(self.encode_event(&events[0])?),
+            None
+        });
+
+        let mut events = events.take(max_events);
+        let Some(first) = events.next() else {
+            return Ok(None);
+        };
+        let mut header = bincode::serde::encode_to_vec((BATCH_TAG, self.clock(version)?), format())
+            .map_err(io::Error::other)?;
+        let mut frame = FrameBuffer {
+            bytes: Vec::new(),
+            limit: MAX_FRAME_BYTES - 1, // Leave room for the standalone Event tag.
+            full: false,
+        };
+        bincode::serde::encode_into_std_write(self.event(first)?, &mut frame, format())
+            .map_err(io::Error::other)?;
+        let mut count = 1usize;
+        if header.len() + 1 + frame.bytes.len() > MAX_FRAME_BYTES {
+            // A valid event can use the entire hard limit on its own. Send it
+            // alone through the recovery queue. It was still selected under
+            // the same delivered-clock coverage invariant.
+            let mut bytes = vec![EVENT_TAG as u8];
+            bytes.append(&mut frame.bytes);
+            return Ok(Some(bytes.into()));
         }
-        Ok(())
+        if header.len() + 1 + frame.bytes.len() <= max_bytes {
+            for event in events {
+                let mut count_bytes = [0; 9];
+                let count_len =
+                    bincode::serde::encode_into_slice(count + 1, &mut count_bytes, format())
+                        .map_err(io::Error::other)?;
+                let retained = frame.bytes.len();
+                frame.limit = max_bytes.saturating_sub(header.len() + count_len);
+                if retained >= frame.limit {
+                    break;
+                }
+                match bincode::serde::encode_into_std_write(
+                    self.event(event)?,
+                    &mut frame,
+                    format(),
+                ) {
+                    Ok(_) => count += 1,
+                    Err(_) if frame.full => {
+                        frame.bytes.truncate(retained);
+                        break;
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        }
+        // A first event above the configured budget remains recoverable as
+        // a singleton, capped by the hard frame limit.
+        bincode::serde::encode_into_std_write(count, &mut header, format())
+            .map_err(io::Error::other)?;
+        header.append(&mut frame.bytes);
+        Ok(Some(header.into()))
     }
 
     fn decode_event<P>(&self, event: WireEvent<P>, local: u16) -> io::Result<Event<P>> {
@@ -373,29 +446,175 @@ mod tests {
     }
 
     #[test]
-    fn large_pull_replies_split_into_independently_decodable_frames() {
+    fn bounded_pulls_rotate_origins_retry_losses_and_deliver_each_event_once() {
+        let members = ["2", "10", "20", "30"];
+        let codec = Codec::new([2, 10, 20, 30]);
+        let mut a = TestReplica::bootstrap("2".into(), &members);
+        let mut donor = TestReplica::bootstrap("10".into(), &members);
+        let mut c = TestReplica::bootstrap("20".into(), &members);
+        let mut requester = TestReplica::bootstrap("30".into(), &members);
+        for i in 0..8 {
+            donor.receive(a.send(SetUpdate::Add(format!("a{i}"))).unwrap());
+            donor.receive(c.send(SetUpdate::Add(format!("c{i}"))).unwrap());
+        }
+        donor.send(SetUpdate::Add("from donor".into())).unwrap();
+        let mut origins = Vec::new();
+        for cursor in 0..40 {
+            let pull = codec.encode_pull(requester.delivered_version()).unwrap();
+            let Incoming::Pull(pull) = codec.decode::<Update>(&pull, 30, 10).unwrap() else {
+                panic!()
+            };
+            let recovery = donor.recovery(pull);
+            let Some(frame) = codec.encode_recovery(&recovery, cursor % 4, 1, 64).unwrap() else {
+                break;
+            };
+            assert!(frame.len() <= 64);
+            let Incoming::Batch(batch) = codec.decode::<Update>(&frame, 10, 30).unwrap() else {
+                panic!()
+            };
+            assert_eq!(batch.batch().events().len(), 1);
+            let event = &batch.batch().events()[0];
+            origins.push(event.id().origin_id().as_ref().to_owned());
+            if cursor != 0 {
+                requester.receive_batch(batch.clone());
+                requester.receive_batch(batch);
+            }
+        }
+        assert_eq!(&origins[..3], &["10", "2", "20"]);
+        assert_eq!(requester.delivered_count(), 17);
+    }
+
+    #[test]
+    fn bounded_recovery_honors_byte_budget_and_sends_oversized_events_alone() {
+        let codec = Codec::new([2, 10]);
+        let mut donor = replica("2");
+        let requester = replica("10");
+        let value = "x".repeat(200);
+        let example = donor.send(SetUpdate::Add(value.clone())).unwrap();
+        donor.send(SetUpdate::Remove(value)).unwrap();
+        let single_len = codec.encode_event(example.event()).unwrap().len();
+        let recovery = donor.recovery(requester.since());
+        let single = codec
+            .encode_recovery(&recovery, 0, 8, single_len + 8)
+            .unwrap()
+            .unwrap();
+        assert!(single.len() <= single_len + 8);
+        let oversized = codec.encode_recovery(&recovery, 0, 8, 1).unwrap().unwrap();
+        assert_eq!(oversized, single);
+        for frame in [single, oversized] {
+            let Incoming::Batch(batch) = codec.decode::<Update>(&frame, 2, 10).unwrap() else {
+                panic!()
+            };
+            assert_eq!(batch.batch().events().len(), 1);
+        }
+
+        let mut donor = replica("2");
+        let probe = donor.send(SetUpdate::Add("x".repeat(100_000))).unwrap();
+        let overhead = codec.encode_event(probe.event()).unwrap().len() - 100_000;
+        let mut donor = replica("2");
+        donor
+            .send(SetUpdate::Add("y".repeat(MAX_FRAME_BYTES - overhead)))
+            .unwrap();
+        let recovery = donor.recovery(requester.since());
+        let frame = codec
+            .encode_recovery(&recovery, 0, 8, 256 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.len(), MAX_FRAME_BYTES);
+        assert!(matches!(
+            codec.decode::<Update>(&frame, 2, 10).unwrap(),
+            Incoming::Event(_)
+        ));
+    }
+
+    #[test]
+    fn pulls_advertise_the_delivered_clock_with_no_inbox_exceptions() {
         let codec = Codec::new([2, 10]);
         let mut a = replica("2");
         let mut b = replica("10");
-        for index in 0..8 {
-            a.send(SetUpdate::Add(format!("{index}{}", "x".repeat(200_000))))
-                .unwrap();
+        b.send(SetUpdate::NoOp).unwrap();
+        let original = codec.encode_pull(b.delivered_version()).unwrap();
+        a.send(SetUpdate::NoOp).unwrap();
+        for _ in 0..256 {
+            b.receive(a.send(SetUpdate::NoOp).unwrap());
         }
-        let request = codec.encode_pull(&b.since()).unwrap();
-        let Incoming::Pull(request) = codec.decode::<Update>(&request, 10, 2).unwrap() else {
+        assert_eq!(b.since().since().except().len(), 256);
+        let pull = codec.encode_pull(b.delivered_version()).unwrap();
+        assert_eq!(pull, original);
+        let Incoming::Pull(pull) = codec.decode::<Update>(&pull, 10, 2).unwrap() else {
             panic!()
         };
-        let frames = codec.encode_batch(&a.pull(request)).unwrap();
-        assert!(frames.len() >= 2);
-        for frame in frames.into_iter().rev() {
-            assert!(frame.len() <= MAX_FRAME_BYTES);
-            match codec.decode::<Update>(&frame, 2, 10).unwrap() {
-                Incoming::Batch(batch) => b.receive_batch(batch),
-                Incoming::Event(event) => b.receive(event),
-                Incoming::Pull(_) => panic!(),
-            }
-        }
-        assert_eq!(b.delivered_count(), 8);
+        assert_eq!(pull.since().version().origin_seq(), 1);
+        assert!(pull.since().except().is_empty());
+    }
+
+    #[test]
+    fn recovery_excludes_buffered_events_until_their_dependencies_are_delivered() {
+        let members = ["2", "10", "20", "30"];
+        let codec = Codec::new([2, 10, 20, 30]);
+        let mut a = TestReplica::bootstrap("2".into(), &members);
+        let mut donor = TestReplica::bootstrap("10".into(), &members);
+        let mut c = TestReplica::bootstrap("20".into(), &members);
+        let requester = TestReplica::bootstrap("30".into(), &members);
+        let first = a.send(SetUpdate::NoOp).unwrap();
+        let dependency = c.send(SetUpdate::NoOp).unwrap();
+        a.receive(dependency.clone());
+        let blocked = a.send(SetUpdate::NoOp).unwrap();
+        donor.receive(first);
+        donor.receive(blocked.clone());
+        assert_eq!(donor.tcsb().inbox_len(), 1);
+        assert_eq!(donor.tcsb().outbox_len(), 2);
+
+        let batch = donor.pull(requester.since());
+        assert_eq!(batch.batch().events().len(), 1);
+        assert_eq!(batch.batch().events()[0].id().seq(), 1);
+        let recovery = donor.recovery(requester.since());
+        let frame = codec
+            .encode_recovery(&recovery, 0, 64, 1024)
+            .unwrap()
+            .unwrap();
+        let Incoming::Batch(batch) = codec.decode::<Update>(&frame, 10, 30).unwrap() else {
+            panic!()
+        };
+        assert_eq!(batch.batch().events().len(), 1);
+
+        let blocked = codec.event(blocked.event()).unwrap();
+        let mut version = codec.clock(donor.delivered_version()).unwrap();
+        let origin = usize::from(blocked.version.origin);
+        // Cover the event's own sequence but leave a dependency uncovered.
+        version.entries[origin] = blocked.version.entries[origin];
+        let malformed = codec
+            .encode(&Payload::Batch {
+                version,
+                events: vec![blocked],
+            })
+            .unwrap();
+        assert_eq!(
+            codec
+                .decode::<Update>(&malformed, 10, 30)
+                .err()
+                .unwrap()
+                .to_string(),
+            "event exceeds batch clock"
+        );
+
+        donor.receive(dependency);
+        assert_eq!(donor.tcsb().inbox_len(), 0);
+        let recovery = donor.recovery(requester.since());
+        let frame = codec
+            .encode_recovery(&recovery, 0, 64, 1024)
+            .unwrap()
+            .unwrap();
+        let Incoming::Batch(batch) = codec.decode::<Update>(&frame, 10, 30).unwrap() else {
+            panic!()
+        };
+        let events = batch.batch().events();
+        assert_eq!(events.len(), 3);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.id().origin_id().as_ref() == "2" && event.id().seq() == 2)
+        );
     }
 
     #[test]

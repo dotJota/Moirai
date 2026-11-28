@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
-from benchmark_config import manifest, validate
+from benchmark_config import REPLICA_LIMITS, manifest, replica_config, validate
 
 
 class NetworkLimitTests(unittest.TestCase):
@@ -47,6 +47,19 @@ class NetworkLimitTests(unittest.TestCase):
             for item in manifest(validated)['items']:
                 if item['kind'] == 'Pod':
                     self.assertNotIn('initContainers', item['spec'])
+
+    def test_replica_queue_and_recovery_settings_default_and_pass_through(self):
+        for key, (default, maximum) in REPLICA_LIMITS.items():
+            with self.subTest(key=key):
+                config = copy.deepcopy(self.config)
+                config['replica_settings'].pop(key, None)
+                self.assertEqual(replica_config(validate(config), 0)['replica'][key], default)
+                config['replica_settings'][key] = maximum
+                self.assertEqual(replica_config(validate(config), 0)['replica'][key], maximum)
+                for invalid in (0, True, maximum + 1):
+                    config['replica_settings'][key] = invalid
+                    with self.assertRaises(ValueError):
+                        validate(config)
 
     def test_rejects_invalid_limits(self):
         for key in ('rate_kbit_s', 'burst_bytes', 'latency_ms'):

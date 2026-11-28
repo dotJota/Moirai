@@ -32,6 +32,20 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(recovered, events)
             validate(recovered, 0, False)
 
+    def test_additive_peer_diagnostics_are_accepted(self):
+        events = complete_log()
+        for event in events:
+            if event["type"] == "benchmark_sample":
+                event["network_diagnostics"] = {
+                    "outgoing": {"broadcast_pending_depth": 1},
+                    "client_admission_pauses": 0,
+                    "peers": [{"peer_id": 1, "connection_generation": 2,
+                               "waiting_for_writability": True,
+                               "current_writability_wait_ns": 500, "tcp": None}],
+                }
+        validate(events, 0, False)
+        self.assertEqual(join_records(events[:2], events), events)
+
     def test_rotated_snapshot_joins_without_duplicate_samples(self):
         events = complete_log()
         recovered = join_records(events[:4], events[2:])

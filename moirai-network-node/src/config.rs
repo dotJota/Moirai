@@ -1,3 +1,4 @@
+use crate::transport::MAX_FRAME_BYTES;
 use moirai_protocol::{commitment::wire_id::StableReplicaId, replica::ReplicaId};
 use serde::Deserialize;
 use std::{
@@ -30,6 +31,16 @@ pub struct Config {
     pub pull_interval_ms: NonZeroU64,
     #[serde(default = "one")]
     pub pull_peer_count: usize,
+    #[serde(default = "broadcast_capacity")]
+    pub broadcast_channel_capacity: NonZeroUsize,
+    #[serde(default = "broadcast_capacity")]
+    pub broadcast_pending_capacity: NonZeroUsize,
+    #[serde(default = "recovery_capacity")]
+    pub recovery_queue_capacity: NonZeroUsize,
+    #[serde(default = "recovery_max_events")]
+    pub recovery_max_events: NonZeroUsize,
+    #[serde(default = "recovery_max_bytes")]
+    pub recovery_max_bytes: NonZeroUsize,
     /// Emit an ordinary replicated no-op after this long without a client update.
     /// `null` disables idle no-ops. Remote events and reads do not reset the timer.
     #[serde(default = "noop_interval")]
@@ -51,6 +62,18 @@ pub struct Config {
 
 fn one() -> usize {
     1
+}
+pub(crate) fn broadcast_capacity() -> NonZeroUsize {
+    NonZeroUsize::new(64).unwrap()
+}
+pub(crate) fn recovery_capacity() -> NonZeroUsize {
+    NonZeroUsize::new(16).unwrap()
+}
+fn recovery_max_events() -> NonZeroUsize {
+    NonZeroUsize::new(128).unwrap()
+}
+fn recovery_max_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(256 * 1024).unwrap()
 }
 fn http_limit() -> NonZeroUsize {
     NonZeroUsize::new(64).unwrap()
@@ -82,6 +105,21 @@ impl Config {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        if [
+            self.broadcast_channel_capacity,
+            self.broadcast_pending_capacity,
+            self.recovery_queue_capacity,
+            self.recovery_max_events,
+        ]
+        .iter()
+        .any(|limit| limit.get() > 65_536)
+            || self.recovery_max_bytes.get() > MAX_FRAME_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "queue and recovery limits exceed their maximums",
+            ));
+        }
         let mut ids = BTreeSet::from([self.replica_id]);
         if self
             .peers

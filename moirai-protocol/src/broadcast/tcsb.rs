@@ -13,7 +13,11 @@
 //
 /////////////////////////////////////////////////////////////////////////////
 
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{
+    collections::BTreeMap,
+    fmt::Debug,
+    ops::Bound::{Excluded, Included},
+};
 
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
@@ -43,7 +47,8 @@ pub trait IsTcsb<O> {
     fn send(&mut self, op: O) -> EventMessage<O>;
     /// Return a message containing the version vector and except set to pull events from other replicas.
     fn since(&self) -> SinceMessage;
-    /// Return the batch of events since the given version and are not in the except set.
+    /// Return retained events covered by this replica's delivered clock that are
+    /// after the requested version and outside its exception set.
     fn pull(&mut self, since: SinceMessage) -> BatchMessage<O>;
     /// Return the next causally ready event to be delivered, if any.
     fn next_causally_ready(&mut self) -> Option<Event<O>>;
@@ -74,6 +79,38 @@ pub struct Tcsb<O> {
     interner: Interner,
     /// The indices of the columns that were updated in the last matrix clock update, used for efficient stable version computation.
     last_updated_columns: Vec<ReplicaIdx>,
+}
+
+/// A delivered-clock snapshot and its eligible retained events, borrowed from TCSB.
+pub struct Recovery<'a, O> {
+    version: Version,
+    since: Since,
+    outbox: &'a FxHashMap<ReplicaIdx, BTreeMap<usize, Event<O>>>,
+}
+
+impl<O> Recovery<'_, O> {
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+
+    /// Missing events in sequence order, excluding events from the requester itself.
+    pub fn events(&self, origin: ReplicaIdx) -> impl Iterator<Item = &Event<O>> {
+        let delivered = self.version.seq_by_idx(origin);
+        let requested = self.since.version().seq_by_idx(origin);
+        self.outbox
+            .get(&origin)
+            .filter(|_| requested < delivered && origin != self.since.version().origin_idx())
+            .into_iter()
+            .flat_map(move |events| events.range((Excluded(requested), Included(delivered))))
+            .map(|(_, event)| event)
+            .filter(|event| {
+                !self.since.except().contains(event.id())
+                    && event
+                        .version()
+                        .iter()
+                        .all(|(idx, seq)| seq <= self.version.seq_by_idx(idx))
+            })
+    }
 }
 
 impl<O> IsTcsb<O> for Tcsb<O>
@@ -150,30 +187,15 @@ where
         }
     }
 
-    /// # Complexity
-    /// `O(n log n + k log k)` where `n` is the number of replicas and `k` is the number of events returned.
     fn pull(&mut self, since: SinceMessage) -> BatchMessage<O> {
-        let since = self.internalize_since(since);
-        let mut events = Vec::new();
-
-        // Iterate over replicas in the version vector and only fetch needed ranges
-        for (replica_idx, req_seq) in since.version().iter() {
-            // Skip events originating from the requesting replica itself
-            if replica_idx == since.version().origin_idx() {
-                continue;
-            }
-
-            if let Some(events_by_seq) = self.outbox.get(&replica_idx) {
-                // Range query: get all events with sequence > req_seq
-                for (_, event) in events_by_seq.range((req_seq + 1)..) {
-                    if !since.except().contains(event.id()) {
-                        events.push(event.clone());
-                    }
-                }
-            }
-        }
-
-        let batch = Batch::new(events, self.matrix_clock.origin_version().clone());
+        let recovery = self.recovery(since);
+        let events = recovery
+            .since
+            .version()
+            .iter()
+            .flat_map(|(origin, _)| recovery.events(origin).cloned())
+            .collect();
+        let batch = Batch::new(events, recovery.version);
         BatchMessage::new(batch, self.interner.resolver().clone())
     }
 
@@ -198,6 +220,20 @@ impl<O> Tcsb<O>
 where
     O: Clone,
 {
+    pub fn delivered_version(&self) -> &Version {
+        self.matrix_clock.origin_version()
+    }
+
+    /// Inspect eligible history without cloning updates or traversing the full backlog.
+    pub fn recovery(&mut self, since: SinceMessage) -> Recovery<'_, O> {
+        let since = self.internalize_since(since);
+        Recovery {
+            version: self.delivered_version().clone(),
+            since,
+            outbox: &self.outbox,
+        }
+    }
+
     /// Record a received event in the inbox and outbox if it is valid.
     fn record(&mut self, event: Event<O>) {
         if self.is_valid(&event) {

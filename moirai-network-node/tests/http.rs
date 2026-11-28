@@ -1,4 +1,4 @@
-use moirai_network_node::{Application, Config, Node, NodeHandle};
+use moirai_network_node::{Application, Config, Node, NodeHandle, Packet, Transport};
 use moirai_protocol::{
     commitment::{
         commit_log::CommitmentLog,
@@ -12,12 +12,26 @@ use moirai_protocol::{
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{Read as _, Write},
+    io::{self, Read as _, Write},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+// HTTP limit tests need an admissible link that never supplies remote
+// commitment progress, independently of the TCP admission tests.
+struct SilentPeer;
+
+impl Transport for SilentPeer {
+    fn poll(&mut self) -> io::Result<Vec<Packet>> {
+        Ok(Vec::new())
+    }
+
+    fn send(&mut self, _peer: u16, _bytes: Arc<[u8]>) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn request(port: u16, method: &str, path: &str, body: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -73,7 +87,7 @@ fn start_node_with_limits(
             },
             no_op: || SetUpdate::NoOp,
         };
-        let mut node = Node::new(config, log, app).unwrap();
+        let mut node = Node::with_transport(config, log, app, SilentPeer).unwrap();
         tx.send(node.handle()).unwrap();
         node.run(None).unwrap();
     });

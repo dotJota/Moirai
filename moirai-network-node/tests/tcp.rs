@@ -47,17 +47,13 @@ fn connect(a: &mut TcpTransport, b: &mut TcpTransport) {
 }
 
 #[test]
-fn persistent_link_carries_large_frames_both_ways_and_bounds_queues() {
+fn persistent_link_carries_large_frames_both_ways_and_enforces_frame_limit() {
     let (mut a, mut b) = pair();
     connect(&mut a, &mut b);
     let bytes: Arc<[u8]> = vec![42; MAX_FRAME_BYTES].into();
     for _ in 0..4 {
         a.send(10, bytes.clone()).unwrap();
     }
-    assert_eq!(
-        a.send(10, bytes.clone()).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
     b.send(2, Arc::from(&b"reply"[..])).unwrap();
     let mut received = 0;
     let mut reply = false;
@@ -88,6 +84,17 @@ fn peer_exit_is_detected_and_links_reconnect() {
     connect(&mut a, &mut b);
     let a_address = a.local_addr().unwrap();
     let b_address = b.local_addr().unwrap();
+    eventually(|| a.connection_diagnostics()[0].writer.socket_bytes_accepted > 0);
+    let before = a.connection_diagnostics().remove(0);
+    assert_eq!(before.connection_generation, 1);
+    assert_eq!(before.writer.write_would_block, 0);
+    assert!(!before.outstanding.waiting_for_writability);
+    #[cfg(target_os = "linux")]
+    {
+        let tcp = before.tcp.unwrap();
+        assert!(tcp.sender_mss_bytes.unwrap() > 0);
+        assert!(tcp.send_queue_bytes.is_some());
+    }
     drop(b);
     eventually(|| {
         a.poll().unwrap();
@@ -97,9 +104,18 @@ fn peer_exit_is_detected_and_links_reconnect() {
         a.send(10, Arc::from(&b"lost"[..])).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
+    let disconnected = a.connection_diagnostics().remove(0);
+    assert!(disconnected.tcp.is_none());
+    assert!(disconnected.outstanding.oldest_broadcast_age_ns.is_none());
+    assert_eq!(
+        disconnected.writer.socket_bytes_accepted,
+        before.writer.socket_bytes_accepted
+    );
     let mut b = TcpTransport::bind(10, b_address, &[peer(2, a_address)]).unwrap();
     connect(&mut a, &mut b);
-    a.send(10, Arc::from(&b"after reconnect"[..])).unwrap();
+    assert_eq!(a.connection_diagnostics()[0].connection_generation, 2);
+    a.send_recovery(10, Arc::from(&b"after reconnect"[..]), false)
+        .unwrap();
     eventually(|| {
         a.poll().unwrap();
         b.poll()
@@ -107,6 +123,15 @@ fn peer_exit_is_detected_and_links_reconnect() {
             .into_iter()
             .any(|packet| packet.bytes == b"after reconnect")
     });
+    eventually(|| {
+        a.connection_diagnostics()[0]
+            .writer
+            .recovery_frames_accepted
+            == 1
+    });
+    let after = a.connection_diagnostics().remove(0);
+    assert_eq!(after.writer.recovery_payload_bytes_accepted, 15);
+    assert!(after.writer.socket_bytes_accepted >= before.writer.socket_bytes_accepted + 19);
 }
 
 fn frame(payload: &[u8]) -> Vec<u8> {

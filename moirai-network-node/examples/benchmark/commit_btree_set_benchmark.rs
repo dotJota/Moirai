@@ -170,6 +170,7 @@ where
     let (send, receive) = mpsc::sync_channel(config.workload.queue_capacity.get());
     let mut send = Some(send);
     let mut producer = None;
+    let mut completed_workload = None;
     let mut baseline = None;
     let mut updates = 0;
     let mut queries = 0;
@@ -219,14 +220,10 @@ where
         let mut queue_busy = false;
         if phase == Phase::Running {
             let poll_at = Instant::now() + POLL_INTERVAL;
-            loop {
+            while node.client_admission_open() {
                 let operation = match receive.try_recv() {
                     Ok(operation) => operation,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        drained = true;
-                        break;
-                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 };
                 let dequeued_at = Instant::now();
                 match operation {
@@ -256,6 +253,18 @@ where
                     break;
                 }
             }
+            if producer.as_ref().is_some_and(|worker| worker.is_finished()) {
+                completed_workload = Some(
+                    producer
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| io::Error::other("workload thread panicked"))?,
+                );
+            }
+            drained = completed_workload
+                .as_ref()
+                .is_some_and(|stats| stats.enqueued == updates + queries);
         }
 
         if Instant::now() >= next_noop {
@@ -270,6 +279,11 @@ where
             let now = Instant::now();
             let resource_delta = Resources::read(&config.network_interface)?.since(resources)?;
             let memory = node.log_memory_usage_bytes();
+            let network_diagnostics = json!({
+                "outgoing": node.transport().diagnostics(),
+                "peers": node.transport().connection_diagnostics(),
+                "client_admission_pauses": node.client_admission_pauses(),
+            });
             let observer = &mut node.replica_mut().state_mut().protocol_mut().observer;
             println!(
                 "{}",
@@ -277,6 +291,7 @@ where
                     "type":"benchmark_sample", "replica_id":id, "timestamp_unix_ms":unix_ms(),
                     "elapsed_ns":now.duration_since(start).as_nanos() as u64,
                     "resources":resource_delta, "log_memory_bytes":memory,
+                    "network_diagnostics":network_diagnostics,
                     "processed_updates":updates, "processed_queries":queries,
                     "committed_updates":observer.committed_updates,
                     "committed_local_updates":observer.committed_local_updates,
@@ -304,11 +319,7 @@ where
         }
 
         if drained {
-            let stats = producer
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| io::Error::other("workload thread panicked"))?;
+            let stats = completed_workload.take().unwrap();
             println!(
                 "{}",
                 json!({

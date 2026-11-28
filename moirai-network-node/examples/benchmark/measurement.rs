@@ -13,7 +13,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use super::commit_set_benchmark::{Child, Update};
+use super::replica::{Child, Update};
 
 #[derive(Default)]
 pub struct Observer {

@@ -1,5 +1,6 @@
 use crate::{
     Config, TcpTransport, Transport, http_api,
+    transport::MAX_FRAME_BYTES,
     wire::{Codec, Incoming},
 };
 use deepsize::DeepSizeOf;
@@ -12,11 +13,12 @@ use moirai_protocol::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, VecDeque},
     io,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, SyncSender},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -24,6 +26,7 @@ use std::{
 
 const MAX_REQUESTS: usize = 256;
 const REQUESTS_PER_TICK: usize = 64;
+const RECOVERY_RESPONSES_PER_TICK: usize = 4;
 
 pub type CoreReplica<L> = Replica<L, Tcsb<<L as IsLog>::Update>>;
 
@@ -83,9 +86,33 @@ enum ClientRequest<C> {
     },
 }
 
+impl<C> ClientRequest<C> {
+    fn is_update(&self) -> bool {
+        matches!(self, Self::Update { .. })
+    }
+}
+
+struct Requests<C> {
+    queue: VecDeque<ClientRequest<C>>,
+    updates: usize,
+}
+
+impl<C> Requests<C> {
+    fn pop(&mut self, admit_updates: bool) -> Option<ClientRequest<C>> {
+        if admit_updates {
+            let request = self.queue.pop_front()?;
+            self.updates -= usize::from(request.is_update());
+            Some(request)
+        } else {
+            let index = self.queue.iter().position(|request| !request.is_update())?;
+            self.queue.remove(index)
+        }
+    }
+}
+
 /// Thread-safe client channel. The core replica itself stays on its owner thread.
 pub struct NodeHandle<C> {
-    requests: SyncSender<ClientRequest<C>>,
+    requests: Arc<Mutex<Requests<C>>>,
     stopped: Arc<AtomicBool>,
     timeout: Duration,
 }
@@ -112,15 +139,22 @@ impl<C> NodeHandle<C> {
     }
 
     fn enqueue(&self, request: ClientRequest<C>) -> io::Result<()> {
+        let mut requests = self.requests.lock().unwrap();
         if self.is_stopped() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        self.requests
-            .try_send(request)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-            })
+        let update = request.is_update();
+        let queued = if update {
+            requests.updates
+        } else {
+            requests.queue.len() - requests.updates
+        };
+        if queued >= MAX_REQUESTS {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        requests.queue.push_back(request);
+        requests.updates += usize::from(update);
+        Ok(())
     }
 
     /// Weak: acknowledge local application. Strong: wait for the application
@@ -203,6 +237,16 @@ fn state_response(config: &Config, state: Value) -> Value {
     json!({"replica_id":config.replica_id, "replica_name":config.replica_name, "state":state})
 }
 
+#[derive(Default)]
+struct RecoveryPeer {
+    pull: Option<Vec<u8>>,
+    first_origin: usize,
+}
+
+fn admission_threshold(members: usize) -> usize {
+    members - (members / 2 + 1) + 1
+}
+
 pub struct Node<L: IsLog, T = TcpTransport> {
     config: Config,
     replica: CoreReplica<L>,
@@ -210,12 +254,15 @@ pub struct Node<L: IsLog, T = TcpTransport> {
     codec: Codec,
     application: Application<L>,
     handle: NodeHandle<L::Command>,
-    requests: Receiver<ClientRequest<L::Command>>,
     pending: Vec<Pending>,
     next_pull: Instant,
     next_noop: Option<Instant>,
     next_memory: Instant,
     pull_cursor: usize,
+    recovery_peers: BTreeMap<u16, RecoveryPeer>,
+    pending_pulls: VecDeque<u16>,
+    admission_paused: bool,
+    admission_pauses: u64,
 }
 
 impl<L> Node<L, TcpTransport>
@@ -226,11 +273,7 @@ where
 {
     pub fn new(config: Config, state: L, application: Application<L>) -> io::Result<Self> {
         config.validate()?;
-        let transport = TcpTransport::bind(
-            config.replica_id,
-            ("0.0.0.0", config.listen_port),
-            &config.peers,
-        )?;
+        let transport = TcpTransport::from_config(&config)?;
         Self::with_transport(config, state, application, transport)
     }
 }
@@ -254,9 +297,11 @@ where
         let replica =
             Replica::bootstrap_with_state(config.replica_id.to_string().into(), &ids, state);
         let codec = Codec::new(members.iter().map(|(id, _)| id.0));
-        let (requests, receiver) = mpsc::sync_channel(MAX_REQUESTS);
         let handle = NodeHandle {
-            requests,
+            requests: Arc::new(Mutex::new(Requests {
+                queue: VecDeque::new(),
+                updates: 0,
+            })),
             stopped: Arc::new(AtomicBool::new(false)),
             timeout: Duration::from_millis(config.request_timeout_ms.get()),
         };
@@ -267,15 +312,22 @@ where
                 .noop_interval_ms
                 .map(|ms| now + Duration::from_millis(ms.get())),
             next_memory: now + Duration::from_millis(config.memory_usage_interval_ms.get()),
+            recovery_peers: config
+                .peers
+                .iter()
+                .map(|peer| (peer.replica_id, RecoveryPeer::default()))
+                .collect(),
             config,
             replica,
             transport,
             codec,
             application,
             handle,
-            requests: receiver,
             pending: Vec::new(),
             pull_cursor: 0,
+            pending_pulls: VecDeque::new(),
+            admission_paused: false,
+            admission_pauses: 0,
         })
     }
 
@@ -298,8 +350,28 @@ where
         self.replica.state().deep_size_of()
     }
 
-    /// Apply and push a local command. Use this from a hook so its events are
-    /// broadcast as well as applied. It does not reset the client inactivity timer.
+    /// Check before dequeuing each operation from an embedded client workload.
+    pub fn client_admission_open(&mut self) -> bool {
+        let threshold = admission_threshold(self.config.peers.len() + 1);
+        let blocked = self
+            .config
+            .peers
+            .iter()
+            .filter(|peer| self.transport.blocks_admission(peer.replica_id))
+            .take(threshold)
+            .count();
+        let paused = blocked >= threshold;
+        self.admission_pauses += u64::from(paused && !self.admission_paused);
+        self.admission_paused = paused;
+        !paused
+    }
+
+    pub fn client_admission_pauses(&self) -> u64 {
+        self.admission_pauses
+    }
+
+    /// Apply and push a local command, including protocol no-ops from hooks.
+    /// Checks for admission belong at the client dequeue site.
     pub fn broadcast(&mut self, command: L::Command) -> io::Result<EventId> {
         self.apply(command).map_err(|(_, error)| error)
     }
@@ -307,7 +379,7 @@ where
     fn apply(&mut self, command: L::Command) -> Result<EventId, (bool, io::Error)> {
         // Preflight the full next event before mutating state, including its clock
         // and commitment metadata. As in the core API, prepare should be pure.
-        let mut version = self.replica.since().since().version().clone();
+        let mut version = self.replica.delivered_version().clone();
         version.increment();
         let preview = Event::new(
             EventId::from(&version),
@@ -330,7 +402,9 @@ where
             .map_err(|error| (true, error))?;
         for peer in &self.config.peers {
             // Send failures leave the event in TCSB history for later pulls.
-            let _ = self.transport.send(peer.replica_id, bytes.clone());
+            let _ = self
+                .transport
+                .send_broadcast(peer.replica_id, bytes.clone());
         }
         Ok(message.event().id().clone())
     }
@@ -369,25 +443,35 @@ where
     /// Execute one bounded iteration. Useful when embedding in another event loop.
     pub fn tick(&mut self) -> io::Result<()> {
         for packet in self.transport.poll()? {
+            if Codec::is_pull(&packet.bytes) {
+                if packet.bytes.len() <= MAX_FRAME_BYTES
+                    && let Some(peer) = self.recovery_peers.get_mut(&packet.peer)
+                    && peer.pull.replace(packet.bytes).is_none()
+                {
+                    self.pending_pulls.push_back(packet.peer);
+                }
+                continue;
+            }
             match self
                 .codec
                 .decode::<L::Update>(&packet.bytes, packet.peer, self.config.replica_id)
             {
                 Ok(Incoming::Event(message)) => self.replica.receive(message),
                 Ok(Incoming::Batch(message)) => self.replica.receive_batch(message),
-                Ok(Incoming::Pull(since)) => {
-                    let batch = self.replica.pull(since);
-                    for bytes in self.codec.encode_batch(&batch)? {
-                        if self.transport.send(packet.peer, bytes).is_err() {
-                            break;
-                        }
-                    }
-                }
+                Ok(Incoming::Pull(_)) => unreachable!("pull classified by its wire tag"),
                 Err(error) => eprintln!("discarding invalid message from {}: {error}", packet.peer),
             }
         }
+        self.service_pulls()?;
         for _ in 0..REQUESTS_PER_TICK {
-            let Ok(request) = self.requests.try_recv() else {
+            let admit_updates = self.client_admission_open();
+            let Some(request) = self
+                .handle
+                .requests
+                .try_lock()
+                .ok()
+                .and_then(|mut requests| requests.pop(admit_updates))
+            else {
                 break;
             };
             match request {
@@ -426,11 +510,13 @@ where
             self.next_pull = now + Duration::from_millis(self.config.pull_interval_ms.get());
             let count = self.config.pull_peer_count.min(self.config.peers.len());
             if count > 0 {
-                let bytes = self.codec.encode_pull(&self.replica.since())?;
+                let bytes = self.codec.encode_pull(self.replica.delivered_version())?;
                 for _ in 0..count {
                     let peer = &self.config.peers[self.pull_cursor];
                     self.pull_cursor = (self.pull_cursor + 1) % self.config.peers.len();
-                    let _ = self.transport.send(peer.replica_id, bytes.clone());
+                    let _ = self
+                        .transport
+                        .send_recovery(peer.replica_id, bytes.clone(), true);
                 }
             }
         }
@@ -473,6 +559,39 @@ where
         Ok(())
     }
 
+    fn service_pulls(&mut self) -> io::Result<()> {
+        for _ in 0..RECOVERY_RESPONSES_PER_TICK {
+            let Some(id) = self.pending_pulls.pop_front() else {
+                break;
+            };
+            let peer = self.recovery_peers.get_mut(&id).unwrap();
+            let request = peer.pull.take().unwrap();
+            match self
+                .codec
+                .decode::<L::Update>(&request, id, self.config.replica_id)
+            {
+                Ok(Incoming::Pull(since)) => {
+                    let recovery = self.replica.recovery(since);
+                    let bytes = self.codec.encode_recovery(
+                        &recovery,
+                        peer.first_origin,
+                        self.config.recovery_max_events.get(),
+                        self.config.recovery_max_bytes.get(),
+                    )?;
+                    // Rotate the first origin even after a failed enqueue.
+                    // The next request's own delivered clock sets the ranges.
+                    peer.first_origin = (peer.first_origin + 1) % (self.config.peers.len() + 1);
+                    if let Some(bytes) = bytes {
+                        let _ = self.transport.send_recovery(id, bytes, false);
+                    }
+                }
+                Ok(_) => unreachable!("pull classified by its wire tag"),
+                Err(error) => eprintln!("discarding invalid message from {id}: {error}"),
+            }
+        }
+        Ok(())
+    }
+
     /// Run until the handle is stopped or an error occurs. Pass `None` for the
     /// built-in protocols, or a callback for external commitment/protocol work.
     pub fn run(&mut self, mut hook: Option<&mut TickHook<'_, L, T>>) -> io::Result<()>
@@ -502,6 +621,7 @@ where
             Ok(())
         })();
         self.handle.stop();
+        self.transport.shutdown();
         self.finish_pending();
         drop(api);
         result
@@ -517,7 +637,12 @@ impl<L: IsLog, T> Node<L, T> {
                 "node stopped before commitment",
             );
         }
-        while let Ok(request) = self.requests.try_recv() {
+        let queued = {
+            let mut requests = self.handle.requests.lock().unwrap();
+            requests.updates = 0;
+            std::mem::take(&mut requests.queue)
+        };
+        for request in queued {
             let reply = match request {
                 ClientRequest::Update { wait, reply, .. } => CommitReply::Update { wait, reply },
                 ClientRequest::CommitQuery { reply, .. } => CommitReply::Query(reply),
@@ -536,5 +661,202 @@ impl<L: IsLog, T> Drop for Node<L, T> {
     fn drop(&mut self) {
         self.handle.stop();
         self.finish_pending();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Packet;
+    use moirai_protocol::{
+        commitment::examples::commit_set::{CommitSet, SetUpdate},
+        state::po_log::VecLog,
+    };
+    use std::collections::BTreeSet;
+
+    type Log = VecLog<CommitSet<String>>;
+    type Update = SetUpdate<String>;
+
+    #[derive(Default)]
+    struct ScriptedTransport {
+        incoming: Vec<Packet>,
+        recovery: Vec<(u16, Arc<[u8]>, bool)>,
+        blocked: BTreeSet<u16>,
+        rejected: Vec<u16>,
+    }
+
+    impl Transport for ScriptedTransport {
+        fn poll(&mut self) -> io::Result<Vec<Packet>> {
+            Ok(std::mem::take(&mut self.incoming))
+        }
+
+        fn send(&mut self, peer: u16, _bytes: Arc<[u8]>) -> io::Result<()> {
+            if self.blocked.contains(&peer) {
+                self.rejected.push(peer);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if peer == 2 {
+                self.blocked.insert(peer);
+            }
+            Ok(())
+        }
+
+        fn send_recovery(&mut self, peer: u16, bytes: Arc<[u8]>, request: bool) -> io::Result<()> {
+            self.recovery.push((peer, bytes, request));
+            Ok(())
+        }
+
+        fn blocks_admission(&self, peer: u16) -> bool {
+            self.blocked.contains(&peer)
+        }
+    }
+
+    #[test]
+    fn majority_threshold_matches_odd_even_and_solo_memberships() {
+        for (n, threshold) in [(1, 1), (3, 2), (4, 2), (5, 3), (6, 3)] {
+            assert_eq!(admission_threshold(n), threshold);
+            let mut node = node(n as u16);
+            node.transport.blocked = (2..=threshold as u16).collect();
+            assert!(node.client_admission_open(), "n={n}");
+            if n > 1 {
+                node.transport.blocked.insert(threshold as u16 + 1);
+                assert!(!node.client_admission_open(), "n={n}");
+                assert!(!node.client_admission_open(), "n={n}");
+                assert_eq!(node.client_admission_pauses(), 1);
+                node.transport.blocked.remove(&2);
+                assert!(node.client_admission_open(), "n={n}");
+            }
+        }
+    }
+
+    fn node(n: u16) -> Node<Log, ScriptedTransport> {
+        let peers: Vec<_> = (2..=n)
+            .map(|id| json!({"replica_id":id,"address":"127.0.0.1:1"}))
+            .collect();
+        let config = serde_json::from_value(json!({
+            "replica_id": 1,
+            "listen_port": 0,
+            "peers": peers,
+            "pull_peer_count": 1,
+            "noop_interval_ms": 1000,
+            "memory_usage_enabled": false,
+        }))
+        .unwrap();
+        Node::with_transport(
+            config,
+            Log::default(),
+            Application {
+                query: |_| json!(null),
+                query_stable: |_| json!(null),
+                committed: |replica, _| {
+                    replica.delivered_version().sum() > replica.delivered_version().origin_seq()
+                },
+                no_op: || SetUpdate::NoOp,
+            },
+            ScriptedTransport::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pauses_between_updates_and_keeps_reception_recovery_commitment_and_noops_running() {
+        let mut node = node(3);
+        node.transport.blocked.insert(3);
+        let handle = node.handle();
+        let first = handle.update(Update::Add("retained".into()), true).unwrap();
+        let second = handle.update(Update::Add("later".into()), false).unwrap();
+        let health = handle.health().unwrap();
+
+        node.tick().unwrap();
+        assert_eq!(node.replica.delivered_version().origin_seq(), 1);
+        assert!(node.transport.rejected.contains(&3));
+        assert!(second.try_recv().is_err());
+        assert!(first.try_recv().is_err());
+        assert_eq!(health.try_recv().unwrap()["status"], "ok");
+
+        let mut peer = CoreReplica::<Log>::bootstrap("2".into(), &["1", "2", "3"]);
+        let requester = CoreReplica::<Log>::bootstrap("3".into(), &["1", "2", "3"]);
+        let remote = peer.send(Update::NoOp).unwrap();
+        node.transport.incoming.push(Packet {
+            peer: 2,
+            bytes: node.codec.encode_event(remote.event()).unwrap().to_vec(),
+        });
+        node.transport.incoming.push(Packet {
+            peer: 3,
+            bytes: node
+                .codec
+                .encode_pull(requester.delivered_version())
+                .unwrap()
+                .to_vec(),
+        });
+        node.next_noop = Some(Instant::now());
+        node.next_pull = Instant::now();
+        node.tick().unwrap();
+
+        assert_eq!(node.replica.delivered_version().origin_seq(), 2); // Includes an idle no-op.
+        assert_eq!(node.replica.delivered_version().sum(), 3); // Includes the remote no-op.
+        assert!(first.try_recv().unwrap().success); // The waiting update committed.
+        assert!(second.try_recv().is_err());
+        assert_eq!(node.client_admission_pauses(), 1);
+        let (_, bytes, _) = node
+            .transport
+            .recovery
+            .iter()
+            .find(|(id, _, request)| *id == 3 && !request)
+            .unwrap();
+        let Incoming::Batch(batch) = node.codec.decode::<Update>(bytes, 1, 3).unwrap() else {
+            panic!()
+        };
+        assert!(
+            batch
+                .batch()
+                .events()
+                .iter()
+                .any(|event| matches!(event.op(), Update::Add(value) if value == "retained"))
+        );
+        assert!(
+            node.transport
+                .recovery
+                .iter()
+                .any(|(_, _, request)| *request)
+        );
+
+        node.transport.blocked.remove(&3);
+        node.tick().unwrap();
+        assert!(second.try_recv().unwrap().success);
+        assert_eq!(node.replica.delivered_version().origin_seq(), 3);
+    }
+
+    #[test]
+    fn duplicate_pulls_are_coalesced_and_response_work_is_capped_per_tick() {
+        let mut node = node(7);
+        node.broadcast(Update::NoOp).unwrap();
+        for id in 2..=7 {
+            let requester = CoreReplica::<Log>::bootstrap(
+                id.to_string().into(),
+                &["1", "2", "3", "4", "5", "6", "7"],
+            );
+            let bytes = node
+                .codec
+                .encode_pull(requester.delivered_version())
+                .unwrap()
+                .to_vec();
+            for _ in 0..10 {
+                node.transport.incoming.push(Packet {
+                    peer: id,
+                    bytes: bytes.clone(),
+                });
+            }
+        }
+        node.tick().unwrap();
+        assert_eq!(node.transport.recovery.len(), RECOVERY_RESPONSES_PER_TICK);
+        node.tick().unwrap();
+        let ids: Vec<_> = node
+            .transport
+            .recovery
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(ids, (2..=7).collect::<Vec<_>>());
     }
 }

@@ -1,3 +1,5 @@
+#[cfg(any(feature = "serde", feature = "test_utils"))]
+use crate::commitment::commit_protocols::omega::support_op::{PartialReference, VoteEncoding};
 use std::convert::Infallible;
 
 use crate::{
@@ -391,7 +393,10 @@ fn tcsb_translation_commitment_pruning_and_crash_progress() {
         for origin in 0..2 {
             counter += 1;
             let message = nodes[origin].send(counter).unwrap();
-            assert_eq!(message.event().op().vote, StableReplicaId(0));
+            assert!(matches!(
+                message.event().op().vote,
+                VoteEncoding::Previous | VoteEncoding::Explicit(StableReplicaId(0))
+            ));
             for receiver in 0..2 {
                 if receiver != origin {
                     nodes[receiver].receive(message.clone());
@@ -436,18 +441,16 @@ fn tcsb_translation_commitment_pruning_and_crash_progress() {
         Some(ReplicaIdx(1))
     );
     let prepared = nodes[1].prepare(counter + 1);
-    assert_eq!(prepared.vote, StableReplicaId(0));
+    assert_eq!(prepared.vote, VoteEncoding::Previous);
     assert!(!prepared.is_partial, "B has no majority voting for it");
-    assert!(prepared.last_partial.is_none());
+    assert_eq!(prepared.last_partial, PartialReference::Absent);
     let prepared = nodes[0].prepare(counter + 1);
     assert!(prepared.is_partial, "A has majority support");
-    assert_eq!(
-        prepared
-            .last_partial
-            .expect("A must have a supported checkpoint")
-            .origin,
-        StableReplicaId(0)
-    );
+    assert!(match prepared.last_partial {
+        PartialReference::PreviousOwnEvent => true,
+        PartialReference::Explicit(id) => id.origin == StableReplicaId(0),
+        PartialReference::Absent => false,
+    });
 }
 
 #[cfg(feature = "serde")]
@@ -463,11 +466,11 @@ fn payload_round_trip_preserves_global_vote_and_predecessor_ids() {
     );
     let bytes = serde_json::to_vec(&payload).unwrap();
     let decoded: SupportOp<u64> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(decoded.vote, StableReplicaId(7));
+    assert_eq!(decoded.vote, VoteEncoding::Explicit(StableReplicaId(7)));
     assert_eq!(decoded.last_partial, payload.last_partial);
     assert_eq!(
         decoded.last_partial,
-        Some(StableEventId::new(StableReplicaId(42), 3))
+        PartialReference::Explicit(StableEventId::new(StableReplicaId(42), 3))
     );
     // The serialized identities are independent of each receiver's local index assignment.
 }

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAGIC: &[u8; 4] = b"MRN1";
+const MAGIC: &[u8; 4] = b"MRN2";
 
 type Frame = Arc<[u8]>;
 

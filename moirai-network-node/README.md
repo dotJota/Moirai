@@ -247,7 +247,7 @@ Other routes return 404.
 ## Wire format and transport behavior
 
 TCP uses one persistent bidirectional connection per pair; the smaller numeric
-ID initiates it. A framed setup message carries `MRN1`, a two-byte sender ID, and
+ID initiates it. A framed setup message carries `MRN2`, a two-byte sender ID, and
 the sorted two-byte member IDs. All later frames have just a four-byte network
 byte-order length prefix followed by the bincode payload. TCP enables Nagle
 avoidance and kernel keepalive (2 seconds idle, 1 second probe interval, 3
@@ -257,12 +257,9 @@ event-driven commitment oracle.
 The payload contains only an event, a pull, or a batch. It uses variable-width
 integers, canonical numeric member slots, and vector clocks. Membership strings,
 resolvers, redundant event sequence numbers, and Lamport timestamps are omitted;
-the receiver reconstructs them. Serde `Option::None` carries only a one-byte
-presence tag and **no absent-item payload**. For example, a small-vote
-`SupportOp` with no previous partial adds three bytes over its child update:
-vote, partial flag, and option presence. A present reference adds only its
-compact origin and sequence fields. Do not use serde `skip_serializing_if` on
-binary payload fields, since positional binary decoding needs their tags.
+the receiver reconstructs them. Omega's commitment payload uses
+[a control byte and optional explicit IDs](../moirai-protocol/src/commitment/README.md#compact-event-metadata).
+Peers using MRN1 have a different payload format and are rejected at setup.
 
 Frames are capped at 1 MiB. Broadcasts share immutable payloads across peers.
 The writer finishes the length prefix and payload before selecting another

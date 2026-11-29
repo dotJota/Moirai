@@ -383,7 +383,7 @@ mod tests {
     use moirai_protocol::{
         broadcast::tcsb::Tcsb,
         commitment::{
-            commit_protocols::omega::support_op::SupportOp,
+            commit_protocols::omega::support_op::{PartialReference, SupportOp, VoteEncoding},
             examples::commit_set::{CommitSet, SetUpdate},
             wire_id::{StableEventId, StableReplicaId},
         },
@@ -399,32 +399,256 @@ mod tests {
     }
 
     #[test]
-    fn compact_support_metadata_omits_the_absent_event_id() {
+    fn support_control_bytes_and_full_frame_sizes_match_the_layout() {
+        #[derive(Serialize)]
+        struct Legacy<O> {
+            op: O,
+            vote: StableReplicaId,
+            is_partial: bool,
+            last_partial: Option<StableEventId>,
+        }
         let codec = Codec::new([2, 10]);
-        let mut a = replica("2");
-        let message = a.send(SetUpdate::Add("apple".into())).unwrap();
+        let mut issuer = replica("2");
+        let message = issuer.send(SetUpdate::Add("apple".into())).unwrap();
         let event = message.event();
-        let plain = codec.encode_event(event).unwrap();
-        let support = SupportOp::new(event.op().clone(), StableReplicaId(2), false, None);
-        let committed = event.clone().unfold(support);
-        let bytes = codec.encode_event(&committed).unwrap();
-        // One byte each for the small vote, partial flag, and presence flag.
-        assert_eq!(bytes.len(), plain.len() + 3);
-        let some = committed.clone().unfold(SupportOp::new(
-            event.op().clone(),
-            StableReplicaId(2),
-            true,
-            Some(StableEventId::new(StableReplicaId(10), 7)),
-        ));
-        assert_eq!(codec.encode_event(&some).unwrap().len(), bytes.len() + 2);
-        let Incoming::Event(decoded) = codec.decode::<SupportOp<Update>>(&bytes, 2, 10).unwrap()
+        let old_reference = StableEventId::new(StableReplicaId(2), 6);
+        let fallback = StableEventId::new(StableReplicaId(u16::MAX), 70_000);
+        let cases = [
+            (
+                VoteEncoding::Previous,
+                false,
+                PartialReference::Absent,
+                None,
+                0x00,
+                3,
+                1,
+            ),
+            (
+                VoteEncoding::Previous,
+                true,
+                PartialReference::PreviousOwnEvent,
+                Some(old_reference),
+                0x06,
+                5,
+                1,
+            ),
+            (
+                VoteEncoding::Explicit(StableReplicaId(2)),
+                false,
+                PartialReference::Absent,
+                None,
+                0x01,
+                3,
+                2,
+            ),
+            (
+                VoteEncoding::Explicit(StableReplicaId(2)),
+                true,
+                PartialReference::Explicit(fallback),
+                Some(fallback),
+                0x0b,
+                11,
+                10,
+            ),
+        ];
+        let plain_len = codec.encode_event(event).unwrap().len();
+        assert_eq!(plain_len, 12);
+        for (vote, is_partial, last_partial, old_ref, control, old_len, new_len) in cases {
+            let payload = SupportOp {
+                op: event.op(),
+                vote,
+                is_partial,
+                last_partial,
+            };
+            let encoded = bincode::serde::encode_to_vec(&payload, format()).unwrap();
+            assert_eq!(encoded[0], control);
+            let legacy = Legacy {
+                op: event.op(),
+                vote: StableReplicaId(2),
+                is_partial,
+                last_partial: old_ref,
+            };
+            let old = codec.encode_event(&event.clone().unfold(legacy)).unwrap();
+            let compact = event.clone().unfold(payload.clone());
+            let bytes = codec.encode_event(&compact).unwrap();
+            assert_eq!(
+                (old.len(), bytes.len()),
+                (plain_len + old_len, plain_len + new_len)
+            );
+            assert_eq!(codec.encode_event(&compact).unwrap(), bytes);
+            let Incoming::Event(decoded) =
+                codec.decode::<SupportOp<Update>>(&bytes, 2, 10).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(decoded.event().op().vote, vote);
+            assert_eq!(decoded.event().op().last_partial, last_partial);
+        }
+        let mut version = event.version().clone();
+        version.set_by_idx(version.origin_idx(), 70_000);
+        let long = Event::new(
+            EventId::from(&version),
+            Lamport::from(&version),
+            event.op(),
+            version,
+        );
+        let old = long.clone().unfold(Legacy {
+            op: long.op(),
+            vote: StableReplicaId(u16::MAX),
+            is_partial: true,
+            last_partial: Some(StableEventId::new(StableReplicaId(u16::MAX), 69_999)),
+        });
+        let new = long.clone().unfold(SupportOp {
+            op: long.op(),
+            vote: VoteEncoding::Previous,
+            is_partial: true,
+            last_partial: PartialReference::PreviousOwnEvent,
+        });
+        assert_eq!(codec.encode_event(&old).unwrap().len() + 4, 33);
+        assert_eq!(codec.encode_event(&new).unwrap().len() + 4, 21);
+    }
+
+    #[test]
+    fn bincode_round_trips_all_control_modes_and_rejects_bad_or_truncated_fields() {
+        for vote in [
+            VoteEncoding::Previous,
+            VoteEncoding::Explicit(StableReplicaId(u16::MAX)),
+        ] {
+            for (is_partial, last_partial) in [
+                (false, PartialReference::Absent),
+                (true, PartialReference::Absent),
+                (true, PartialReference::PreviousOwnEvent),
+                (
+                    true,
+                    PartialReference::Explicit(StableEventId::new(StableReplicaId(2), u64::MAX)),
+                ),
+            ] {
+                let payload = SupportOp {
+                    op: "child".to_owned(),
+                    vote,
+                    is_partial,
+                    last_partial,
+                };
+                let pair = (payload.clone(), payload.clone());
+                let bytes = bincode::serde::encode_to_vec(&pair, format()).unwrap();
+                let (decoded, used) = bincode::serde::decode_from_slice::<
+                    (SupportOp<String>, SupportOp<String>),
+                    _,
+                >(&bytes, format())
+                .unwrap();
+                assert_eq!(decoded, pair);
+                assert_eq!(used, bytes.len());
+                for len in 0..bytes.len() {
+                    assert!(
+                        bincode::serde::decode_from_slice::<
+                            (SupportOp<String>, SupportOp<String>),
+                            _,
+                        >(&bytes[..len], format())
+                        .is_err()
+                    );
+                }
+            }
+        }
+        for control in [0x10, 0x0e, 0x04, 0x08] {
+            assert!(
+                bincode::serde::decode_from_slice::<SupportOp<u8>, _>(&[control, 0], format())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_relay_repairs_a_missing_vote_change_before_delivering_compact_successors() {
+        use moirai_protocol::commitment::{
+            commit_log::CommitmentLog,
+            commit_protocols::omega::{
+                omega_commit::OmegaCommit,
+                oracle::{IsOracle, Omega},
+            },
+        };
+        use moirai_protocol::replica::ReplicaId;
+        type Log = CommitmentLog<VecLog<CommitSet<String>>, OmegaCommit<Omega>>;
+        type Node = Replica<Log, Tcsb<SupportOp<Update>>>;
+        let names = ["2", "10", "42"];
+        let members = || {
+            [2, 10, 42]
+                .into_iter()
+                .zip(names.map(ReplicaId::from))
+                .map(|(id, name)| (StableReplicaId(id), name))
+                .collect()
+        };
+        let node = |name: &str, id, vote| {
+            Node::bootstrap_with_state(
+                name.into(),
+                &names,
+                Log::new(
+                    VecLog::default(),
+                    OmegaCommit::from_parts(
+                        Omega::with_leader(StableReplicaId(vote)),
+                        members(),
+                        StableReplicaId(id),
+                    ),
+                ),
+            )
+        };
+        let codec = Codec::new([2, 10, 42]);
+        let (mut issuer, mut receiver, mut relay) =
+            (node("2", 2, 2), node("10", 10, 10), node("42", 42, 42));
+        let first = issuer.send(SetUpdate::Add("first".into())).unwrap();
+        issuer
+            .state_mut()
+            .protocol_mut()
+            .get_mut_oracle()
+            .set_leader(StableReplicaId(42));
+        let change = issuer.send(SetUpdate::Add("change".into())).unwrap();
+        let compact = issuer.send(SetUpdate::Add("compact".into())).unwrap();
+        assert_eq!(
+            change.event().op().vote,
+            VoteEncoding::Explicit(StableReplicaId(42))
+        );
+        assert_eq!(compact.event().op().vote, VoteEncoding::Previous);
+        for event in [&compact, &first, &compact] {
+            let bytes = codec.encode_event(event.event()).unwrap();
+            let Incoming::Event(decoded) =
+                codec.decode::<SupportOp<Update>>(&bytes, 2, 10).unwrap()
+            else {
+                panic!()
+            };
+            receiver.receive(decoded);
+        }
+        assert_eq!(receiver.delivered_count(), 1);
+        assert_eq!(receiver.tcsb().inbox_len(), 1);
+
+        relay.receive(first);
+        relay.receive(change);
+        relay.receive(compact.clone());
+        relay.send(SetUpdate::Add("relay".into())).unwrap();
+        let pull = codec.encode_pull(receiver.delivered_version()).unwrap();
+        let Incoming::Pull(request) = codec.decode::<SupportOp<Update>>(&pull, 10, 42).unwrap()
         else {
             panic!()
         };
-        assert!(decoded.event().op().last_partial.is_none());
-        assert_eq!(decoded.event().op().vote, StableReplicaId(2));
-        // No names, membership list, duplicate sequence, or Lamport field.
-        assert!(plain.len() < 20);
+        let bytes = codec
+            .encode_recovery(&relay.recovery(request), 0, 16, 4096)
+            .unwrap()
+            .unwrap();
+        let Incoming::Batch(decoded) = codec.decode::<SupportOp<Update>>(&bytes, 42, 10).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decoded.batch().events().len(), 3); // Includes the buffered successor and two origins.
+        receiver.receive_batch(decoded.clone());
+        receiver.receive_batch(decoded);
+        receiver.receive(compact);
+        assert_eq!(receiver.delivered_count(), 4);
+        assert_eq!(receiver.tcsb().inbox_len(), 0);
+        for item in ["first", "change", "compact", "relay"] {
+            assert!(receiver.query(&Contains(item.to_owned())));
+        }
+        assert_eq!(
+            receiver.state().protocol().get_oracle().query(),
+            StableReplicaId(10)
+        );
     }
 
     #[test]

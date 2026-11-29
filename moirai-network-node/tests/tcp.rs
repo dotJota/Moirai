@@ -149,7 +149,7 @@ fn partial_handshakes_and_frames_are_retained_and_invalid_lengths_close_links() 
     let mut b = TcpTransport::bind(10, "127.0.0.1:0", &[peer(2, "127.0.0.1:1")]).unwrap();
     let mut raw = TcpStream::connect(b.local_addr().unwrap()).unwrap();
     raw.set_nodelay(true).unwrap();
-    let hello = frame(&[b'M', b'R', b'N', b'1', 0, 2, 0, 2, 0, 10]);
+    let hello = frame(&[b'M', b'R', b'N', b'2', 0, 2, 0, 2, 0, 10]);
     for byte in hello {
         raw.write_all(&[byte]).unwrap();
         assert!(b.poll().unwrap().is_empty());
@@ -183,7 +183,7 @@ fn membership_mismatches_are_rejected_during_handshake() {
     let mut b = TcpTransport::bind(10, "127.0.0.1:0", &[peer(2, "127.0.0.1:1")]).unwrap();
     let mut raw = TcpStream::connect(b.local_addr().unwrap()).unwrap();
     // Claims the configured sender, but a different member set.
-    raw.write_all(&frame(&[b'M', b'R', b'N', b'1', 0, 2, 0, 2, 0, 11]))
+    raw.write_all(&frame(&[b'M', b'R', b'N', b'2', 0, 2, 0, 2, 0, 11]))
         .unwrap();
     for _ in 0..5 {
         assert!(b.poll().unwrap().is_empty());
@@ -209,7 +209,7 @@ fn nonreading_receiver_accumulates_tcp_backlog_while_another_peer_drains() {
     let mut fast = TcpStream::connect(transport.local_addr().unwrap()).unwrap();
     for (id, stream) in [(1, &mut slow), (2, &mut fast)] {
         stream
-            .write_all(&frame(&[b'M', b'R', b'N', b'1', 0, id, 0, 1, 0, 2, 0, 3]))
+            .write_all(&frame(&[b'M', b'R', b'N', b'2', 0, id, 0, 1, 0, 2, 0, 3]))
             .unwrap();
     }
     eventually(|| {
@@ -235,4 +235,24 @@ fn nonreading_receiver_accumulates_tcp_backlog_while_another_peer_drains() {
     fast.read_exact(&mut data).unwrap();
     assert_eq!(&data[16..], frame(b"repair"));
     transport.shutdown();
+}
+
+#[test]
+fn legacy_wire_version_is_rejected_before_a_peer_is_established() {
+    let mut node = TcpTransport::bind(10, "127.0.0.1:0", &[peer(2, "127.0.0.1:1")]).unwrap();
+    let mut legacy = TcpStream::connect(node.local_addr().unwrap()).unwrap();
+    legacy
+        .write_all(&frame(&[b'M', b'R', b'N', b'1', 0, 2, 0, 2, 0, 10]))
+        .unwrap();
+    use std::io::Read;
+    legacy.set_nonblocking(true).unwrap();
+    eventually(|| {
+        assert!(node.poll().unwrap().is_empty());
+        assert!(!node.is_connected(2));
+        match legacy.read(&mut [0; 32]) {
+            Ok(0) => true,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => true,
+            _ => false,
+        }
+    });
 }

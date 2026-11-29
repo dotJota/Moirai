@@ -5,6 +5,54 @@
 `commit_protocols::omega::omega_commit::OmegaCommit<O>`; its replicated update is
 `SupportOp<L::Update>`.
 
+## Compact event metadata
+
+The bincode payload starts with one control byte followed by any explicit
+vote, any explicit partial-leader reference, and the child update.
+
+| Control bits | Meaning |
+| --- | --- |
+| 0 | 0 reuses the issuer's preceding vote. 1 carries a stable replica ID. |
+| 1 | Partial vertex flag. |
+| 2–3 | 00 has no reference. 01 references the immediately preceding event from this issuer. 10 carries a stable event ID. 11 is reserved. |
+| 4–7 | Reserved and zero. |
+
+Explicit IDs retain their bincode integer encoding. For example, `0x06`
+carries only the control byte and child update. `0x0b` carries both IDs.
+The decoder rejects reserved bits, invalid reference modes and references
+on non-partial vertices. JSON uses named fields and typed modes.
+
+Omega first selects the same concrete vote and partial metadata as before.
+It reuses the vote only when it matches its last successfully issued event,
+and replaces a reference only if it exactly names that preceding event.
+Preparation leaves the baseline untouched. TCSB issues the local sequence
+after command acceptance and delivers it synchronously.
+
+At causal delivery Omega reconstructs the metadata from an indexed
+per-origin pair of delivered sequence and resolved stable vote. Reuse requires
+sequence `n - 1` from the event's issuer, and a shorthand reference resolves
+to that same event ID. The strict-causal-past check applies to reconstructed
+and explicit references. `VoteLog` receives the same fully resolved
+`VersionedVote` as with explicit metadata. The baseline advances after
+insertion and survives pruning and cloning. Duplicate suppression remains
+in TCSB. Recovery can buffer later events and relay their compact bytes
+unchanged. Reconnection leaves the protocol baseline in place. Moirai
+currently has no snapshot installation path that skips predecessor replay.
+
+The network node requires the `MRN2` handshake. Older `MRN1` nodes require
+a coordinated upgrade or an explicit compatibility implementation.
+
+Measured framed sizes for a two-member clock and a five-character Add
+(including the four-byte TCP prefix):
+
+| Metadata case | Old metadata bytes | New metadata bytes | Old frame bytes | New frame bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Unchanged vote, non-partial | 3 | 1 | 19 | 17 |
+| Unchanged vote, previous-own-event reference | 5 | 1 | 21 | 17 |
+| Explicit small vote, non-partial | 3 | 2 | 19 | 18 |
+| Explicit small vote and large explicit reference | 11 | 10 | 27 | 26 |
+| Sequence 70000, unchanged large vote and previous-own-event reference | 13 | 1 | 33 | 21 |
+
 ## Building replicas
 
 The example builders configure fixed membership, stable wire IDs, Omega, and

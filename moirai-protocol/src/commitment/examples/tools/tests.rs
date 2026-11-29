@@ -1,7 +1,7 @@
-#[cfg(any(feature = "serde", feature = "test_utils"))]
-use crate::commitment::commit_protocols::omega::support_op::{PartialReference, VoteEncoding};
 use std::convert::Infallible;
 
+#[cfg(any(feature = "serde", feature = "test_utils"))]
+use crate::commitment::commit_protocols::omega::support_op::{PartialReference, VoteEncoding};
 use crate::{
     broadcast::internalizer::Interner,
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
@@ -65,14 +65,10 @@ fn vote(
     )
 }
 
-fn members(n: usize) -> Vec<ReplicaIdx> {
-    (0..n).map(ReplicaIdx).collect()
-}
-
 #[test]
 fn disagreeing_successor_cannot_close_support() {
     let r = clock(&["A", "B", "C"]);
-    let mut log = VoteLog::default();
+    let mut log = VoteLog::new(r.len());
     for v in [
         vote(&r, 0, &[1, 0, 0], 0, false),
         vote(&r, 1, &[0, 1, 0], 0, false),
@@ -83,28 +79,36 @@ fn disagreeing_successor_cannot_close_support() {
     log.insert(candidate.clone());
     log.insert(vote(&r, 0, &[3, 1, 0], 0, false));
     log.insert(vote(&r, 1, &[2, 2, 0], 1, false));
-    assert!(!log.get_leaders(&members(3)).contains(&candidate));
-    assert!(!log.partial_leaders[&candidate].contains_key(&ReplicaIdx(1)));
+    assert!(!log.get_leaders().contains(&candidate));
+    assert!(
+        !log.candidate_support(&candidate)
+            .unwrap()
+            .contains_key(&ReplicaIdx(1))
+    );
 }
 
 #[test]
 fn first_vertex_has_no_own_predecessor_support() {
     let r = clock(&["A", "B", "C"]);
-    let mut log = VoteLog::default();
+    let mut log = VoteLog::new(r.len());
     log.insert(vote(&r, 1, &[0, 1, 0], 0, false));
     log.insert(vote(&r, 2, &[0, 0, 1], 0, false));
     let candidate = vote(&r, 0, &[1, 1, 1], 0, true);
     log.insert(candidate.clone());
     log.insert(vote(&r, 0, &[2, 1, 1], 0, false));
     log.insert(vote(&r, 1, &[1, 2, 1], 0, false));
-    assert!(!log.get_leaders(&members(3)).contains(&candidate));
-    assert!(!log.partial_leaders[&candidate].contains_key(&ReplicaIdx(0)));
+    assert!(!log.get_leaders().contains(&candidate));
+    assert!(
+        !log.candidate_support(&candidate)
+            .unwrap()
+            .contains_key(&ReplicaIdx(0))
+    );
 }
 
 #[test]
 fn closed_support_is_immutable() {
     let r = clock(&["A", "B"]);
-    let mut log = VoteLog::default();
+    let mut log = VoteLog::new(r.len());
     log.insert(vote(&r, 0, &[1, 0], 0, false));
     log.insert(vote(&r, 1, &[0, 1], 0, false));
     let candidate = vote(&r, 0, &[2, 1], 0, true);
@@ -112,7 +116,9 @@ fn closed_support_is_immutable() {
     log.insert(vote(&r, 1, &[2, 2], 0, false));
     log.insert(vote(&r, 1, &[2, 3], 1, false));
     assert_eq!(
-        log.partial_leaders[&candidate].get(&ReplicaIdx(1)),
+        log.candidate_support(&candidate)
+            .unwrap()
+            .get(&ReplicaIdx(1)),
         Some(&true)
     );
 }
@@ -120,7 +126,7 @@ fn closed_support_is_immutable() {
 #[test]
 fn delayed_concurrent_candidate_does_not_use_pruned_votes() {
     let r = clock(&["A", "B", "C"]);
-    let mut log = VoteLog::default();
+    let mut log = VoteLog::new(r.len());
     for v in [
         vote(&r, 0, &[1, 0, 0], 0, false),
         vote(&r, 1, &[0, 1, 0], 2, false),
@@ -137,25 +143,22 @@ fn delayed_concurrent_candidate_does_not_use_pruned_votes() {
     log.insert(checkpoint.clone());
     log.insert(vote(&r, 0, &[6, 3, 1], 0, false));
     log.insert(vote(&r, 1, &[5, 4, 1], 0, false));
-    assert!(log.get_leaders(&members(3)).contains(&checkpoint));
+    assert!(log.get_leaders().contains(&checkpoint));
     let metadata = log.get_causal_frontier(checkpoint.version());
     log.set_committed(checkpoint.version());
     log.prune(&metadata);
-    assert!(!log.causal_votes[&ReplicaIdx(1)].contains_key(&2));
+    assert_eq!(log.retained_vote(ReplicaIdx(1), 2), None);
     let delayed = vote(&r, 2, &[2, 2, 2], 2, true);
     log.insert(delayed.clone());
-    assert!(!log.partial_leaders.contains_key(&delayed));
-    assert_eq!(
-        log.causal_votes[&ReplicaIdx(2)].get(&2),
-        Some(&ReplicaIdx(2))
-    );
-    assert!(log.ready_to_commit(&members(3)).is_empty());
+    assert!(log.candidate_support(&delayed).is_none());
+    assert_eq!(log.retained_vote(ReplicaIdx(2), 2), Some(ReplicaIdx(2)));
+    assert!(log.ready_to_commit().is_empty());
 }
 
 #[test]
 fn predecessor_is_deliberately_selected_before_the_outgoing_vote() {
     let r = clock(&["A", "B", "C"]);
-    let mut log = VoteLog::default();
+    let mut log = VoteLog::new(r.len());
     for v in [
         vote(&r, 0, &[1, 0, 0], 0, false),
         vote(&r, 1, &[0, 1, 0], 0, false),
@@ -166,7 +169,7 @@ fn predecessor_is_deliberately_selected_before_the_outgoing_vote() {
     ] {
         log.insert(v);
     }
-    let (partial, previous) = log.is_potential(ReplicaIdx(1), &members(3));
+    let (partial, previous) = log.is_potential(ReplicaIdx(1));
     assert!(partial);
     assert_eq!(
         previous.as_ref().map(|p| (p.id(), p.seq())),
@@ -183,7 +186,7 @@ fn predecessor_is_deliberately_selected_before_the_outgoing_vote() {
     log.insert(vote(&r, 0, &[5, 2, 1], 1, false));
     log.insert(vote(&r, 2, &[4, 2, 2], 1, false));
     let checkpoints: Vec<_> = log
-        .ready_to_commit(&members(3))
+        .ready_to_commit()
         .into_iter()
         .map(|v| (v.origin_idx(), v.origin_seq()))
         .collect();

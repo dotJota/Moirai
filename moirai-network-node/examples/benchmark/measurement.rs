@@ -1,3 +1,10 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs, io,
+    os::raw::{c_int, c_long},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
 use deepsize::{Context, DeepSizeOf};
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
@@ -6,12 +13,6 @@ use moirai_protocol::{
     state::effect_context::EffectContext,
 };
 use serde::Serialize;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fs, io,
-    os::raw::{c_int, c_long},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
 
 use super::replica::{Child, Update};
 
@@ -141,7 +142,7 @@ impl<A: AtomicBroadcastProtocol<Child>> AtomicBroadcastProtocol<Child> for Measu
         self.inner.ab_handler(event, ctx);
     }
 
-    fn ab_ready_to_commit(&self) -> Vec<&Version> {
+    fn ab_ready_to_commit(&mut self) -> Vec<&Version> {
         self.inner.ab_ready_to_commit()
     }
 
@@ -248,8 +249,9 @@ pub fn unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     #[test]
     fn a_batch_committed_at_seal_retains_each_updates_own_queue_wait() {

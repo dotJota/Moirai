@@ -24,8 +24,8 @@ where
     /// Commitment protocol handler of events
     fn ab_handler(&mut self, event: Event<Self::Update>, ctx: &mut EffectContext<'_>);
 
-    /// Returns checkpoints ready to commit, in commit sequence order
-    fn ab_ready_to_commit(&self) -> Vec<&Version>;
+    /// Collect the complete ready batch in commit sequence order for immediate application.
+    fn ab_ready_to_commit(&mut self) -> Vec<&Version>;
 
     /// Prune protocol metadata using a committed checkpoint
     fn ab_prune(&mut self, event_version: &Version);

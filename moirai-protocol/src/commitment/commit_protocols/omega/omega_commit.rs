@@ -29,12 +29,8 @@ where
     committed_frontier: Option<CausalFrontier>,
     system_members: Vec<(StableReplicaId, ReplicaId)>,
     local_indices: FxHashMap<StableReplicaId, ReplicaIdx>,
-    member_indices: Vec<ReplicaIdx>,
     name_order: Vec<usize>,
     own_id: StableReplicaId,
-    // The last causally delivered sequence and resolved vote for each origin.
-    // Unlike VoteLog metadata these baselines survive every pruning cut.
-    delivered_votes: Vec<Option<(usize, StableReplicaId)>>,
 }
 
 impl<L, O> AtomicBroadcastProtocol<L> for OmegaCommit<O>
@@ -58,8 +54,8 @@ where
         let mut payload = SupportOp::new(op, vote, is_partial, reference);
         // TCSB puts the issuer at index zero and synchronously delivers each
         // successful local send before another sequence can be issued.
-        if let Some((seq, previous_vote)) = self.delivered_votes[0] {
-            if vote == previous_vote {
+        if let Some((seq, previous_vote)) = self.vote_log.latest_vote(ReplicaIdx(0)) {
+            if vote == self.system_members[previous_vote.0].0 {
                 payload.vote = VoteEncoding::Previous;
             }
             if reference.is_some_and(|id| id.origin == self.own_id && id.seq == seq as u64) {
@@ -84,21 +80,20 @@ where
             payload.is_partial || payload.last_partial == PartialReference::Absent,
             "Non-partial vertex has a partial reference"
         );
-        let predecessor = self.delivered_votes[origin.0];
+        let predecessor = self.vote_log.latest_vote(origin);
         assert_eq!(
             predecessor.map_or(0, |(seq, _)| seq).checked_add(1),
             Some(seq),
             "Missing immediate commitment predecessor"
         );
-        let stable_vote = match payload.vote {
-            VoteEncoding::Explicit(vote) => vote,
+        let vote = match payload.vote {
+            VoteEncoding::Explicit(vote) => self.local_id(vote),
             VoteEncoding::Previous => {
                 predecessor
                     .expect("First event must carry an explicit vote")
                     .1
             }
         };
-        let vote = self.local_id(stable_vote);
         let last_partial = match payload.last_partial {
             PartialReference::Absent => None,
             PartialReference::Explicit(id) => Some(id),
@@ -130,11 +125,10 @@ where
             origin_order,
         );
         self.vote_log.insert(vertex);
-        self.delivered_votes[origin.0] = Some((seq, stable_vote));
     }
 
-    fn ab_ready_to_commit(&self) -> Vec<&Version> {
-        self.vote_log.ready_to_commit(&self.member_indices)
+    fn ab_ready_to_commit(&mut self) -> Vec<&Version> {
+        self.vote_log.ready_to_commit()
     }
 
     fn ab_prune(&mut self, event_version: &Version) {
@@ -192,8 +186,7 @@ where
             .enumerate()
             .map(|(idx, (id, _))| (*id, ReplicaIdx(idx)))
             .collect();
-        let member_indices: Vec<_> = (0..system_members.len()).map(ReplicaIdx).collect();
-        let mut by_name = member_indices.clone();
+        let mut by_name: Vec<_> = (0..system_members.len()).map(ReplicaIdx).collect();
         by_name.sort_unstable_by(|a, b| system_members[a.0].1.cmp(&system_members[b.0].1));
         let mut name_order = vec![0; system_members.len()];
         for (rank, idx) in by_name.into_iter().enumerate() {
@@ -206,12 +199,10 @@ where
         );
         Self {
             oracle,
-            vote_log: VoteLog::default(),
+            vote_log: VoteLog::new(system_members.len()),
             committed_frontier: None,
-            delivered_votes: vec![None; system_members.len()],
             system_members,
             local_indices,
-            member_indices,
             name_order,
             own_id,
         }
@@ -257,9 +248,7 @@ where
     }
 
     fn select_metadata(&self) -> (StableReplicaId, bool, Option<StableEventId>) {
-        let (is_partial, previous) = self
-            .vote_log
-            .is_potential(ReplicaIdx(0), &self.member_indices);
+        let (is_partial, previous) = self.vote_log.is_potential(ReplicaIdx(0));
         let vote = self.oracle.query();
         assert!(
             self.local_indices.contains_key(&vote),
@@ -298,7 +287,9 @@ mod tests {
 
     #[test]
     fn committed_frontier_tracks_the_full_checkpoint() {
-        let mut protocol = OmegaCommit::<Omega>::default();
+        let own = StableReplicaId(0);
+        let mut protocol =
+            OmegaCommit::from_parts(Omega::with_leader(own), vec![(own, "A".into())], own);
         assert!(
             <OmegaCommit<Omega> as AtomicBroadcastProtocol<Log>>::ab_last_committed(&protocol)
                 .is_none()
@@ -395,8 +386,9 @@ mod tests {
 
     #[test]
     fn invalid_predecessors_leave_vote_log_and_baseline_untouched() {
-        use crate::event::{id::EventId, lamport::Lamport};
         use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use crate::event::{id::EventId, lamport::Lamport};
 
         let own = StableReplicaId(42);
         let name = ReplicaId::from("A");
@@ -437,42 +429,42 @@ mod tests {
             }));
             assert!(result.is_err());
             assert!(protocol.vote_log.is_empty());
-            assert_eq!(protocol.delivered_votes, [None]);
+            assert!(protocol.vote_log.latest_vote(origin).is_none());
         }
     }
 
     #[cfg(feature = "test_utils")]
     #[test]
-    fn compact_and_explicit_paths_match_through_changes_and_pruning() {
+    fn compact_path_matches_original_scans_through_changes_and_pruning() {
+        use std::collections::HashSet;
+
+        use super::super::vote_log::reference::ScanningVoteLog;
         use crate::{
             broadcast::tcsb::Tcsb,
             commitment::examples::commit_set::SetUpdate,
             data_type::{query::Read, sequential::SequentialEval},
             replica::{IsReplica, Replica},
         };
-        use std::{cell::RefCell, collections::HashSet};
 
         #[derive(Default)]
         struct Path {
             inner: OmegaCommit<Omega>,
-            explicit: bool,
-            ready: RefCell<Vec<Version>>,
+            original: Option<ScanningVoteLog>,
+            ready: Vec<Version>,
         }
 
         impl AtomicBroadcastProtocol<Log> for Path {
             type Update = SupportOp<SetUpdate<u8>>;
 
             fn ab_prepare(&self, op: SetUpdate<u8>) -> Self::Update {
-                if !self.explicit {
+                let Some(original) = &self.original else {
                     return <OmegaCommit<Omega> as AtomicBroadcastProtocol<Log>>::ab_prepare(
                         &self.inner,
                         op,
                     );
-                }
-                let (partial, reference) = self
-                    .inner
-                    .vote_log
-                    .is_potential(ReplicaIdx(0), &self.inner.member_indices);
+                };
+                let (partial, reference) =
+                    original.is_potential(ReplicaIdx(0), self.inner.system_members.len());
                 SupportOp::new(
                     op,
                     self.inner.oracle.query(),
@@ -487,18 +479,20 @@ mod tests {
                 &op.op
             }
             fn is_default(&self) -> bool {
-                self.inner.vote_log.is_empty()
+                self.original
+                    .as_ref()
+                    .map_or_else(|| self.inner.vote_log.is_empty(), ScanningVoteLog::is_empty)
             }
 
             fn ab_handler(&mut self, event: Event<Self::Update>, ctx: &mut EffectContext<'_>) {
-                if !self.explicit {
+                let Some(original) = &mut self.original else {
                     <OmegaCommit<Omega> as AtomicBroadcastProtocol<Log>>::ab_handler(
                         &mut self.inner,
                         event,
                         ctx,
                     );
                     return;
-                }
+                };
                 let payload = event.op();
                 let VoteEncoding::Explicit(vote) = payload.vote else {
                     panic!("explicit baseline")
@@ -511,7 +505,7 @@ mod tests {
                     )),
                     PartialReference::PreviousOwnEvent => panic!("explicit baseline"),
                 };
-                self.inner.vote_log.insert(VersionedVote::new(
+                original.insert(VersionedVote::new(
                     self.inner.local_id(vote),
                     event.version().clone(),
                     payload.is_partial,
@@ -520,17 +514,20 @@ mod tests {
                 ));
             }
 
-            fn ab_ready_to_commit(&self) -> Vec<&Version> {
-                let ready = self
-                    .inner
-                    .vote_log
-                    .ready_to_commit(&self.inner.member_indices);
+            fn ab_ready_to_commit(&mut self) -> Vec<&Version> {
+                let ready = match &self.original {
+                    Some(original) => original.ready_to_commit(self.inner.system_members.len()),
+                    None => self.inner.vote_log.ready_to_commit(),
+                };
                 self.ready
-                    .borrow_mut()
                     .extend(ready.iter().map(|version| (*version).clone()));
                 ready
             }
             fn ab_prune(&mut self, version: &Version) {
+                if let Some(original) = &mut self.original {
+                    original.prune(&self.inner.vote_log.get_causal_frontier(version));
+                    return;
+                }
                 <OmegaCommit<Omega> as AtomicBroadcastProtocol<Log>>::ab_prune(
                     &mut self.inner,
                     version,
@@ -540,6 +537,11 @@ mod tests {
                 self.inner.committed_frontier.as_ref()
             }
             fn ab_set_last_committed(&mut self, version: &Version) {
+                if let Some(original) = &mut self.original {
+                    original.set_committed(version);
+                    self.inner.committed_frontier = Some(CausalFrontier::from(version));
+                    return;
+                }
                 <OmegaCommit<Omega> as AtomicBroadcastProtocol<Log>>::ab_set_last_committed(
                     &mut self.inner,
                     version,
@@ -555,7 +557,7 @@ mod tests {
         ];
         let names = ["zulu", "middle", "alpha"];
         let members: Vec<_> = ids.into_iter().zip(names.map(ReplicaId::from)).collect();
-        let network = |explicit| {
+        let network = |explicit: bool| {
             (0..3)
                 .map(|i| {
                     let protocol = Path {
@@ -564,7 +566,7 @@ mod tests {
                             members.clone(),
                             ids[i],
                         ),
-                        explicit,
+                        original: explicit.then(ScanningVoteLog::default),
                         ..Path::default()
                     };
                     Node::bootstrap_with_state(
@@ -601,9 +603,11 @@ mod tests {
             .inner
             .oracle
             .set_leader(ids[1]);
-        assert_eq!(
-            compact[0].prepare(SetUpdate::NoOp).vote,
-            VoteEncoding::Explicit(ids[1])
+        let changed = compact[0].prepare(SetUpdate::NoOp);
+        assert_eq!(changed.vote, VoteEncoding::Explicit(ids[1]));
+        assert!(
+            changed.is_partial,
+            "Eligibility uses delivered predecessor votes"
         );
         compact[0]
             .state_mut()
@@ -645,6 +649,7 @@ mod tests {
                 let b = explicit[origin].send(cmd).unwrap();
                 assert_eq!(trial.vote, a.event().op().vote);
                 assert_eq!(trial.last_partial, a.event().op().last_partial);
+                assert_eq!(a.event().op().is_partial, b.event().op().is_partial);
                 if [24, 48].contains(&round) || (round == 0 && origin == 2) {
                     assert_eq!(trial.vote, VoteEncoding::Explicit(vote));
                 }
@@ -660,30 +665,11 @@ mod tests {
                     let right = explicit[i].state();
                     let l = left.protocol();
                     let r = right.protocol();
-                    assert_eq!(l.inner.vote_log.causal_votes, r.inner.vote_log.causal_votes);
-                    let vertices = |path: &Path| {
-                        path.inner
-                            .vote_log
-                            .partial_leaders
-                            .iter()
-                            .map(|(vertex, support)| {
-                                let (origin, vote, version, partial, reference) =
-                                    vertex.clone().split();
-                                (
-                                    origin,
-                                    vote,
-                                    version.iter().collect::<Vec<_>>(),
-                                    partial,
-                                    reference,
-                                    support.clone(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    assert_eq!(vertices(l), vertices(r));
+                    l.inner
+                        .vote_log
+                        .assert_matches(r.original.as_ref().unwrap());
                     let checkpoints = |path: &Path| {
                         path.ready
-                            .borrow()
                             .iter()
                             .map(|v| (v.origin_idx(), v.iter().collect::<Vec<_>>()))
                             .collect::<Vec<_>>()
@@ -708,7 +694,6 @@ mod tests {
             node.state()
                 .protocol()
                 .ready
-                .borrow()
                 .iter()
                 .map(|v| {
                     let mut clock = v
@@ -727,7 +712,7 @@ mod tests {
             }
         }
         for node in &compact {
-            let prefix = node.state().protocol().ready.borrow();
+            let prefix = &node.state().protocol().ready;
             assert!(prefix.len() > 10);
             let state: HashSet<u8, _> = node.query(&Read::new());
             assert_eq!(state.len(), 216);

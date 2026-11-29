@@ -1,22 +1,69 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{versioned_vote::VersionedVote, vote_origin::VoteOrigin};
+use super::{
+    versioned_vote::{VersionedVote, VoteOrder},
+    vote_origin::VoteOrigin,
+};
 use crate::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
     replica::ReplicaIdx,
 };
 
+#[cfg(test)]
+pub(super) mod reference;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
+struct Candidate {
+    vertex: VersionedVote,
+    /// Presence means still supporting; true means the first successor has arrived.
+    /// The map length counts both pending and confirmed support.
+    support: BTreeMap<ReplicaIdx, bool>,
+    confirmed: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
+struct DeliveredVote {
+    seq: usize,
+    vote: ReplicaIdx,
+    run_start: usize,
+}
+
 /// Causally delivered votes and incremental support for candidate leaders.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
 pub struct VoteLog {
-    pub(crate) causal_votes: BTreeMap<ReplicaIdx, BTreeMap<usize, ReplicaIdx>>,
-    /// Presence means still supporting; true means the first successor has arrived.
-    pub(crate) partial_leaders: BTreeMap<VersionedVote, BTreeMap<ReplicaIdx, bool>>,
-    pub(crate) last_committed: Option<VersionedVote>,
+    quorum: usize,
+    causal_votes: BTreeMap<ReplicaIdx, BTreeMap<usize, ReplicaIdx>>,
+    latest_votes: Vec<Option<DeliveredVote>>,
+    latest_vote_counts: Vec<usize>,
+    partial_leaders: BTreeMap<VoteOrder, Candidate>,
+    candidate_keys: BTreeMap<VoteOrigin, VoteOrder>,
+    /// Per origin, the ordered keys with pending support from that origin.
+    waiting: Vec<BTreeSet<VoteOrder>>,
+    pub(super) last_committed: Option<VersionedVote>,
+    has_new_leader: bool,
 }
 
 impl VoteLog {
+    /// The fixed local member indices are 0 through member_count - 1.
+    pub fn new(member_count: usize) -> Self {
+        assert!(
+            member_count > 0,
+            "Commitment requires a fixed nonempty membership"
+        );
+        Self {
+            quorum: member_count / 2 + 1,
+            latest_votes: vec![None; member_count],
+            latest_vote_counts: vec![0; member_count],
+            waiting: vec![BTreeSet::new(); member_count],
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.causal_votes.values().all(BTreeMap::is_empty)
             && self.partial_leaders.is_empty()
@@ -24,23 +71,62 @@ impl VoteLog {
     }
 
     pub fn insert(&mut self, vertex: VersionedVote) {
+        assert!(
+            vertex.origin_idx().0 < self.latest_votes.len()
+                && vertex.vote().0 < self.latest_votes.len(),
+            "Votes must use configured local member indices"
+        );
         assert!(vertex.origin_seq() > 0, "Votes must identify actual events");
-        let trace = self.causal_votes.entry(vertex.origin_idx()).or_default();
-        let previous_seq = trace.last_key_value().map_or(0, |(seq, _)| *seq);
+        let origin = vertex.origin_idx();
+        let vote = vertex.vote();
+        let previous = self.latest_votes[origin.0];
+        let previous_seq = previous.map_or(0, |latest| latest.seq);
         assert_eq!(
             previous_seq,
             vertex.origin_seq() - 1,
             "Votes must be delivered once, in causal order"
         );
-        trace.insert(vertex.origin_seq(), vertex.vote());
+        let seq = vertex.origin_seq();
+        let run_start = if let Some(latest) = previous.filter(|latest| latest.vote == vote) {
+            latest.run_start
+        } else {
+            if let Some(old) = previous {
+                self.latest_vote_counts[old.vote.0] -= 1;
+            }
+            self.latest_vote_counts[vote.0] += 1;
+            seq
+        };
+        self.latest_votes[origin.0] = Some(DeliveredVote {
+            seq,
+            vote,
+            run_start,
+        });
+        self.causal_votes
+            .entry(origin)
+            .or_default()
+            .insert(seq, vote);
         self.update_partial_states(&vertex);
 
         // A delayed candidate concurrent with a committed checkpoint can never
         // enter its committed chain. Its old predecessor votes may be pruned.
         // Still record its vote above: later candidates can depend on it.
         if vertex.is_partial() && self.after_committed(&vertex) {
-            let state = self.get_partial_state(&vertex);
-            self.partial_leaders.insert(vertex, state);
+            let support = self.get_partial_state(&vertex);
+            let key = vertex.order_key();
+            for origin in support.keys() {
+                self.waiting[origin.0].insert(key);
+            }
+            self.candidate_keys
+                .insert(vertex.vote_origin().clone(), key);
+            self.partial_leaders.insert(
+                key,
+                Candidate {
+                    vertex,
+                    support,
+                    // Under causal delivery no first successor can have arrived.
+                    confirmed: 0,
+                },
+            );
         }
     }
 
@@ -79,10 +165,13 @@ impl VoteLog {
                 trace.contains_key(&previous),
                 "Missing candidate predecessor vote"
             );
-            if trace
-                .range(previous..)
-                .all(|(_, vote)| *vote == vertex.origin_idx())
-            {
+            // At insertion the inclusive interval ends at the latest
+            // delivery from this origin. First-successor intervals close
+            // separately in update_partial_states and never use this test.
+            #[cfg(test)]
+            reference::count_work(|work| work.suffix += 1);
+            let latest = self.latest_votes[replica.0].expect("Missing latest delivered vote");
+            if latest.vote == vertex.origin_idx() && latest.run_start <= previous {
                 state.insert(replica, false);
             }
         }
@@ -91,92 +180,124 @@ impl VoteLog {
 
     fn update_partial_states(&mut self, vertex: &VersionedVote) {
         let origin = vertex.origin_idx();
-        for (candidate, state) in &mut self.partial_leaders {
-            if state.get(&origin) != Some(&false) {
-                continue;
-            }
+        self.waiting[origin.0].retain(|key| {
+            #[cfg(test)]
+            reference::count_work(|work| work.updates += 1);
+            let Candidate {
+                vertex: candidate,
+                support: state,
+                confirmed,
+            } = self
+                .partial_leaders
+                .get_mut(key)
+                .expect("Missing waiting candidate");
             if vertex.vote() != candidate.origin_idx() {
                 state.remove(&origin);
-                continue;
+                return false;
             }
             if vertex.version().seq_by_idx(candidate.origin_idx()) >= candidate.origin_seq() {
                 state.insert(origin, true);
+                *confirmed += 1;
+                self.has_new_leader |= *confirmed == self.quorum;
+                return false;
             }
-        }
+            true
+        });
     }
 
     pub fn set_committed(&mut self, version: &Version) {
-        if let Some(vertex) = self.get_partial_leader_by_version(version) {
-            assert!(
-                self.after_committed(vertex),
-                "Commit checkpoints must advance causally"
-            );
-            self.last_committed = Some(vertex.clone());
-        } else {
+        let Some(candidate) = Self::get_partial_by_vote_origin(
+            &self.partial_leaders,
+            &self.candidate_keys,
+            &VoteOrigin::from(version),
+        ) else {
             return;
-        }
-    }
-
-    /// Follow immutable sender-chosen predecessors, stopping at the committed cut.
-    pub fn ready_to_commit(&self, members: &[ReplicaIdx]) -> Vec<&Version> {
-        assert!(
-            !members.is_empty(),
-            "Commitment requires a fixed nonempty membership"
-        );
-        let Some((mut anchor, _)) = self
-            .partial_leaders
-            .iter()
-            .rev()
-            .find(|(v, state)| self.after_committed(v) && Self::is_leader(state, members))
-        else {
-            return Vec::new();
         };
-        let mut ready = BTreeSet::new();
-        ready.insert(anchor);
-        while let Some(id) = anchor.last_partial() {
-            if self.already_committed(id) {
-                break;
-            }
-            let previous = self
-                .get_partial_by_vote_origin(id)
-                .expect("Missing uncommitted predecessor checkpoint");
-            assert!(
-                previous.vote_origin() != anchor.vote_origin()
-                    && previous
-                        .version()
-                        .iter()
-                        .all(|(r, seq)| anchor.version().seq_by_idx(r) >= seq),
-                "Checkpoint predecessor must be in its strict causal past"
-            );
-            assert!(ready.insert(previous), "Cycle in checkpoint chain");
-            anchor = previous;
-        }
-        ready
-            .iter()
-            .map(|versioned_vote| versioned_vote.version())
-            .collect()
-    }
-
-    pub fn get_leaders(&self, members: &[ReplicaIdx]) -> BTreeSet<&VersionedVote> {
         assert!(
-            !members.is_empty(),
-            "Commitment requires a fixed nonempty membership"
+            self.after_committed(&candidate.vertex),
+            "Commit checkpoints must advance causally"
         );
+        self.last_committed = Some(candidate.vertex.clone());
+    }
+
+    /// Collect all new leaders and their immutable sender-chosen predecessors.
+    pub fn ready_to_commit(&mut self) -> Vec<&Version> {
+        if !self.has_new_leader {
+            return Vec::new();
+        }
+        let mut ready = BTreeSet::new();
+        for candidate in self.partial_leaders.values().rev() {
+            #[cfg(test)]
+            reference::count_work(|work| work.readiness += 1);
+            if candidate.confirmed < self.quorum || !self.after_committed(&candidate.vertex) {
+                continue;
+            }
+            let mut anchor = &candidate.vertex;
+            // A previously added checkpoint already has its entire chain in ready.
+            while ready.insert(anchor) {
+                let Some(id) = anchor.last_partial() else {
+                    break;
+                };
+                if self.already_committed(id) {
+                    break;
+                }
+                let previous = &Self::get_partial_by_vote_origin(
+                    &self.partial_leaders,
+                    &self.candidate_keys,
+                    id,
+                )
+                .expect("Missing uncommitted predecessor checkpoint")
+                .vertex;
+                assert!(
+                    previous.vote_origin() != anchor.vote_origin()
+                        && previous
+                            .version()
+                            .iter()
+                            .all(|(r, seq)| anchor.version().seq_by_idx(r) >= seq),
+                    "Checkpoint predecessor must be in its strict causal past"
+                );
+                anchor = previous;
+            }
+        }
+        let batch = ready.into_iter().map(VersionedVote::version).collect();
+        self.has_new_leader = false;
+        batch
+    }
+
+    pub fn get_leaders(&self) -> BTreeSet<&VersionedVote> {
         self.partial_leaders
-            .iter()
-            .filter(|(_, state)| Self::is_leader(state, members))
-            .map(|(vertex, _)| vertex)
+            .values()
+            .filter(|c| c.confirmed >= self.quorum)
+            .map(|c| &c.vertex)
             .collect()
     }
 
-    fn get_partial_by_vote_origin(&self, id: &VoteOrigin) -> Option<&VersionedVote> {
-        self.partial_leaders.keys().find(|v| v.vote_origin() == id)
+    fn get_partial_by_vote_origin<'a>(
+        candidates: &'a BTreeMap<VoteOrder, Candidate>,
+        keys: &BTreeMap<VoteOrigin, VoteOrder>,
+        id: &VoteOrigin,
+    ) -> Option<&'a Candidate> {
+        #[cfg(test)]
+        reference::count_work(|work| work.lookup += 1);
+        keys.get(id).map(|key| &candidates[key])
     }
 
-    fn get_partial_leader_by_version(&self, version: &Version) -> Option<&VersionedVote> {
-        self.partial_leaders.keys().find(|v| {
-            v.origin_idx() == version.origin_idx() && v.origin_seq() == version.origin_seq()
-        })
+    #[cfg(test)]
+    pub(crate) fn candidate_support(
+        &self,
+        vertex: &VersionedVote,
+    ) -> Option<&BTreeMap<ReplicaIdx, bool>> {
+        Self::get_partial_by_vote_origin(
+            &self.partial_leaders,
+            &self.candidate_keys,
+            vertex.vote_origin(),
+        )
+        .map(|candidate| &candidate.support)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_vote(&self, origin: ReplicaIdx, seq: usize) -> Option<ReplicaIdx> {
+        self.causal_votes.get(&origin)?.get(&seq).copied()
     }
 
     /// Metadata retention boundary ONLY; not a causally closed application cut.
@@ -195,58 +316,51 @@ impl VoteLog {
             let through = frontier.seq_by_idx(replica);
             trace.retain(|seq, _| *seq > through);
         }
-        self.partial_leaders
-            .retain(|v, _| v.origin_seq() > frontier.seq_by_idx(v.origin_idx()));
-    }
-
-    fn is_leader(state: &BTreeMap<ReplicaIdx, bool>, members: &[ReplicaIdx]) -> bool {
-        members
-            .iter()
-            .filter(|r| state.get(*r) == Some(&true))
-            .count()
-            > members.len() / 2
+        self.partial_leaders.retain(|key, candidate| {
+            let id = candidate.vertex.vote_origin();
+            let keep = id.seq() > frontier.seq_by_idx(id.id());
+            if !keep {
+                self.candidate_keys.remove(id);
+                for (origin, confirmed) in &candidate.support {
+                    if !confirmed {
+                        self.waiting[origin.0].remove(key);
+                    }
+                }
+            }
+            keep
+        });
     }
 
     /// Deliberately select the predecessor in past(new_vertex), before its vote.
     /// This defines the recursive closure documented in CORRECTNESS.md.
-    pub fn is_potential(
-        &self,
-        my_id: ReplicaIdx,
-        members: &[ReplicaIdx],
-    ) -> (bool, Option<VoteOrigin>) {
-        assert!(
-            !members.is_empty(),
-            "Commitment requires a fixed nonempty membership"
-        );
-        let votes = members
-            .iter()
-            .filter(|r| {
-                self.causal_votes
-                    .get(*r)
-                    .and_then(|trace| trace.last_key_value())
-                    .is_some_and(|(_, vote)| *vote == my_id)
-            })
-            .count();
-        if votes <= members.len() / 2 {
+    pub fn is_potential(&self, my_id: ReplicaIdx) -> (bool, Option<VoteOrigin>) {
+        #[cfg(test)]
+        reference::count_work(|work| work.eligibility += 1);
+        let Some(&votes) = self.latest_vote_counts.get(my_id.0) else {
+            return (false, None);
+        };
+        if votes < self.quorum {
             return (false, None);
         }
         let previous = self
             .partial_leaders
-            .iter()
+            .values()
             .rev()
-            .find(|(_, state)| Self::is_current_partial(state, members))
-            .map(|(v, _)| v.vote_origin().clone());
+            .find(|c| c.support.len() >= self.quorum)
+            .map(|c| c.vertex.vote_origin().clone());
         (true, previous)
     }
 
     pub fn latest_frontier(&self) -> Vec<(ReplicaIdx, usize, ReplicaIdx)> {
-        self.causal_votes
+        self.latest_votes
             .iter()
-            .filter_map(|(r, trace)| trace.last_key_value().map(|(seq, vote)| (*r, *seq, *vote)))
+            .enumerate()
+            .filter_map(|(r, latest)| latest.map(|v| (ReplicaIdx(r), v.seq, v.vote)))
             .collect()
     }
 
-    fn is_current_partial(state: &BTreeMap<ReplicaIdx, bool>, members: &[ReplicaIdx]) -> bool {
-        members.iter().filter(|r| state.contains_key(*r)).count() > members.len() / 2
+    /// The reconstructed delivered baseline survives metadata pruning.
+    pub(super) fn latest_vote(&self, origin: ReplicaIdx) -> Option<(usize, ReplicaIdx)> {
+        self.latest_votes[origin.0].map(|v| (v.seq, v.vote))
     }
 }

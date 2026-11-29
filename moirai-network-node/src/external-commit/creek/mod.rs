@@ -4,12 +4,14 @@ mod paxos;
 mod wire;
 mod worker;
 
-pub use worker::{Worker, WorkerConfig};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+    sync::{Arc, Mutex},
+};
 
-pub use moirai_protocol::commitment::commit_protocols::omega::oracle::IsOracle as IsOmega;
-
-use crate::{Node, Transport};
 use deepsize::DeepSizeOf;
+pub use moirai_protocol::commitment::commit_protocols::omega::oracle::IsOracle as IsOmega;
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
     commitment::{
@@ -21,11 +23,9 @@ use moirai_protocol::{
 };
 use paxos::Snapshot;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    io,
-    sync::{Arc, Mutex},
-};
+pub use worker::{Worker, WorkerConfig};
+
+use crate::{Node, Transport};
 
 /// The complete consensus value: a stable origin and its root-event sequence.
 #[derive(
@@ -271,7 +271,7 @@ impl<L: IsLog, O: IsOmega> AtomicBroadcastProtocol<L> for Creek<O> {
             .or_insert(id.seq);
     }
 
-    fn ab_ready_to_commit(&self) -> Vec<&Version> {
+    fn ab_ready_to_commit(&mut self) -> Vec<&Version> {
         self.ready
             .iter()
             .map(|checkpoint| &checkpoint.version)

@@ -38,7 +38,7 @@ impl<L: IsLog> AtomicBroadcastProtocol<L> for LamportCommit {
         self.lamport_tracker.update_timestamp(event.version());
     }
 
-    fn ab_ready_to_commit(&self) -> Vec<&Version> {
+    fn ab_ready_to_commit(&mut self) -> Vec<&Version> {
         self.lamport_tracker.ready_to_commit()
     }
 

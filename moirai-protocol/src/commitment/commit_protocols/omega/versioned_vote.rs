@@ -11,6 +11,9 @@ use crate::{
     replica::ReplicaIdx,
 };
 
+/// Lamport timestamp, stable origin name rank, and origin sequence.
+pub(super) type VoteOrder = (usize, usize, usize);
+
 /// An entry in the vote log, with a replica vote, a vector clock and last seen partial leader
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 #[derive(Debug, Clone)]
@@ -74,6 +77,10 @@ impl VersionedVote {
         &self.last_partial
     }
 
+    pub(super) fn order_key(&self) -> VoteOrder {
+        (self.lamport, self.origin_order, self.origin_seq())
+    }
+
     pub fn split(self) -> (VoteOrigin, ReplicaIdx, Version, bool, Option<VoteOrigin>) {
         (
             self.vote_origin,
@@ -90,10 +97,7 @@ impl VersionedVote {
 // Name ranks are computed once at construction, independently of local indices.
 impl Ord for VersionedVote {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.lamport
-            .cmp(&other.lamport)
-            .then_with(|| self.origin_order.cmp(&other.origin_order))
-            .then_with(|| self.origin_seq().cmp(&other.origin_seq()))
+        self.order_key().cmp(&other.order_key())
     }
 }
 

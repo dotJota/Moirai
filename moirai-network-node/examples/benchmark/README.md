@@ -25,9 +25,14 @@ generator samples independent exponential interarrival delays with mean
 scheduled in a run varies around `duration_s * rate_per_replica`. Arrivals
 more than 1 ms late are counted as missed, while arrivals presented to a
 full queue are dropped. The completion record reports both counters.
-The replica drains the local queue until it is empty, 2 ms have elapsed,
-or broadcast backpressure pauses admission. It checks admission before each
-dequeue. TCP polling, commitment, recovery, admin requests, idle no-ops and
+Each active iteration services the node and protocol, then consumes at most
+`workload.operations_per_iteration` operations (default 32) from the local workload
+queue. Queries count toward the limit. Admission is checked before each nonblocking
+dequeue, and an empty queue ends the batch. After periodic and control work the
+loop waits `workload.iteration_wait_ms` (default 1 ms) even when admission is paused
+or the queue is empty. Processing time adds to the wait. Both settings are
+positive integers, capped at 1000000 operations and 60000 ms respectively.
+The HTTP request queue has its own limit. TCP polling, commitment, recovery, admin requests, idle no-ops and
 sampling continue while admission is paused. The producer continues to offer
 operations to the bounded local queue. A full local queue contributes to the
 existing `queue_full` counter. Samples include `network_diagnostics` with
@@ -52,7 +57,6 @@ An illustrative entry from `network_diagnostics.peers`:
   "traffic_plane": "causal",
   "connected": true,
   "connection_generation": 2,
-  "broadcast_pending_depth": 7,
   "broadcast_skipped_pushes": 12,
   "recovery_enqueue_failures": 2,
   "connection_failures": 1,
@@ -65,8 +69,14 @@ An illustrative entry from `network_diagnostics.peers`:
   "write_would_block": 24,
   "writability_wait_ns": 98000000,
   "max_writability_wait_ns": 47000000,
-  "broadcast_channel_depth": 64,
-  "recovery_channel_depth": 2,
+  "broadcast_queued_frames": 64,
+  "recovery_queued_frames": 2,
+  "broadcast_queued_bytes": 86400,
+  "recovery_queued_bytes": 2100,
+  "accounted_outstanding_bytes": 91381,
+  "congested": true,
+  "congestion_transitions": 1,
+  "tcp_accounting_available": true,
   "oldest_broadcast_age_ns": 52000000,
   "oldest_recovery_age_ns": 20000000,
   "active_frame": {"traffic_class": "broadcast", "age_ns": 52000000, "remaining_bytes": 81},
@@ -88,14 +98,14 @@ An illustrative entry from `network_diagnostics.peers`:
 
 - `connected` is a gauge. `connection_generation` starts at zero and increases
   on each established connection. It keeps its last value when disconnected.
-- The pending and channel depths are frame gauges. Oldest ages cover pending,
-  channel and active frames of their class, timed from first submission with
-  a monotonic clock. Empty ages are null. `active_frame` is null when idle.
+- Per-class queue gauges include reserved commands waiting in shared ingress
+  and frames in worker queues. Queued bytes include prefixes. Oldest ages
+  include active frames and use a monotonic clock starting at first submission. Empty ages are null. `active_frame` is null when idle.
   Its class can also be `handshake`. Its remaining byte count includes any
   unwritten part of the four-byte prefix.
 - Skipped pushes, recovery enqueue failures, connection failures and worker
-  failures are cumulative per peer. Writer counters also accumulate across
-  established connections within the process. Traffic on handshakes that
+  failures are cumulative per peer. Writer counters retain the last accounting
+  snapshot of each retired established connection. Traffic on handshakes that
   never become the selected connection is outside the writer totals.
 - Frame counters advance after a complete frame reaches the local socket.
   Class payload-byte counters count successful writes to serialized payloads,
@@ -118,6 +128,14 @@ An illustrative entry from `network_diagnostics.peers`:
   TCP values are connection-local and a reconnect starts fresh. Missing
   fields are null. The whole TCP object is null for disconnected peers and
   on platforms without these probes.
+- `accounted_outstanding_bytes` includes queued and active bytes plus the last
+  successful TCP occupancy estimate and bytes accepted since that estimate.
+  `tcp_accounting_available` means this connection has had a successful
+  occupancy probe. `congested` and `congestion_transitions` describe the
+  current connection's hysteresis state and transitions. They reset on
+  reconnect. `network_diagnostics.ingress_congested` signals a full command
+  mailbox or a deferred broadcast. `outbound_worker_failed` signals that
+  the shared worker exited unexpectedly.
 
 Divide the change in an accepted-byte counter by elapsed sample seconds to
 get bytes per second for a peer. Divide the change in `writability_wait_ns`
@@ -189,9 +207,14 @@ Latency starts immediately after the replica dequeues a local update. It ends
 when the commit protocol first publishes a frontier that covers the update.
 The protocol observer records each frontier inside the commit path, including
 when one network batch triggers several commits. Both timestamps use the same
-monotonic clock. Queue wait, local queries, and idle no-ops are outside this
-latency distribution. The separate pending-at-seal records provide lower bounds on the latency
-of updates that have not committed at their origin by the final sample.
+monotonic clock. Each sample also has `queue_wait_ns_by_seq`, an object mapping
+the local sequence number from each completed tuple to its queue wait in nanoseconds.
+The producer captures enqueue time immediately before its successful nonblocking
+enqueue attempt. Queue wait ends immediately after dequeue. Queue + commit latency
+adds the two durations for the same update and excludes producer scheduling delay
+and reply delivery. Local queries, idle no-ops, and rejected operations contribute
+no latency samples. Pending-at-seal records support dequeue-based lower bounds.
+Backpressure can stabilize protocol latency while waiting grows in the workload queue.
 
 The cumulative commit counter counts every newly covered workload update
 from any origin once at each observer from its local start. The local commit counter counts just

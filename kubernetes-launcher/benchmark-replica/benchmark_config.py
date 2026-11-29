@@ -10,9 +10,10 @@ CREEK_PORT = REPLICA_PORT + 1
 PROTOCOLS = ("timestamp", "commit", "creek")
 ADMIN_PORT = 8081
 REPLICA_LIMITS = {
-    "broadcast_channel_capacity": (64, 65_536),
-    "broadcast_pending_capacity": (64, 65_536),
-    "recovery_queue_capacity": (16, 65_536),
+    "outbound_broadcast_bytes": (2_097_152, 67_108_864),
+    "outbound_high_bytes": (65_536, 67_108_864),
+    "outbound_resume_bytes": (32_768, 67_108_863),
+    "outbound_quantum_bytes": (16_384, 1_048_576),
     "recovery_max_events": (128, 65_536),
     "recovery_max_bytes": (256 * 1024, 1024 * 1024),
 }
@@ -77,6 +78,9 @@ def validate(config):
     settings = config["replica_settings"]
     if not isinstance(settings, dict):
         raise ValueError("replica_settings must be a JSON object")
+    settings = {name: value for name, value in settings.items() if name not in {
+        "broadcast_channel_capacity", "broadcast_pending_capacity", "recovery_queue_capacity",
+    }}
     settings = {**{name: default for name, (default, _) in REPLICA_LIMITS.items()}, **settings}
     keys(settings, {"pull_interval_ms", "pull_peer_count", "noop_interval_ms", "event_timeout_ms"}
          | REPLICA_LIMITS.keys())
@@ -85,10 +89,16 @@ def validate(config):
     integer(settings, "pull_peer_count", 1, 65_535)
     for key, (_, maximum) in REPLICA_LIMITS.items():
         integer(settings, key, 1, maximum)
+    integer(settings, "outbound_broadcast_bytes", 1024 * 1024 + 4, 64 * 1024 * 1024)
+    if settings["outbound_resume_bytes"] >= settings["outbound_high_bytes"]:
+        raise ValueError("outbound_resume_bytes must be smaller than outbound_high_bytes")
     workload = config["workload"]
+    if not isinstance(workload, dict):
+        raise ValueError("workload must be a JSON object")
+    workload = {"operations_per_iteration": 32, "iteration_wait_ms": 1, **workload}
     keys(workload, {
         "rate_per_replica", "duration_s", "query_percent", "add_percent",
-        "key_space", "queue_capacity", "seed",
+        "key_space", "queue_capacity", "seed", "operations_per_iteration", "iteration_wait_ms",
     })
     integer(workload, "rate_per_replica", 1, 1_000_000)
     duration = integer(workload, "duration_s", 1, 86_400)
@@ -96,12 +106,14 @@ def validate(config):
     integer(workload, "add_percent", 0, 100)
     integer(workload, "key_space", 1, 2**32 - 1)
     integer(workload, "queue_capacity", 1, 1_000_000)
+    integer(workload, "operations_per_iteration", 1, 1_000_000)
+    integer(workload, "iteration_wait_ms", 1, 60_000)
     integer(workload, "seed", 0, 2**64 - 1)
     if config["fault_after_s"] is not None:
         if replicas < 2:
             raise ValueError("fault injection requires at least two replicas")
         integer(config, "fault_after_s", 1, duration - 1)
-    return {**config, "protocol": protocol, "replica_settings": settings}
+    return {**config, "protocol": protocol, "replica_settings": settings, "workload": workload}
 
 
 def pod_name(replica_id):

@@ -37,11 +37,11 @@ class RecoveryTests(unittest.TestCase):
         for event in events:
             if event["type"] == "benchmark_sample":
                 event["network_diagnostics"] = {
-                    "outgoing": {"broadcast_pending_depth": 1},
+                    "outgoing": {"broadcast_skipped_pushes": 1},
                     "client_admission_pauses": 0,
                     "peers": [{"peer_id": 1, "connection_generation": 2,
                                "waiting_for_writability": True,
-                               "current_writability_wait_ns": 500, "tcp": None}],
+                               "current_writability_wait_ns": 500, "broadcast_queued_bytes": 64, "tcp": None}],
                 }
         validate(events, 0, False)
         self.assertEqual(join_records(events[:2], events), events)

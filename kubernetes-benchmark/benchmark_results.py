@@ -12,6 +12,20 @@ NS = 1_000_000_000
 MIB = 1024 * 1024
 
 
+LATENCY_LABELS = {"commit": "Commit latency", "queue_commit": "Queue + commit latency"}
+
+
+def latency_observations(samples, mode):
+    """Yield (commit timestamp, latency) in nanoseconds."""
+    for row in samples:
+        waits = row.get("queue_wait_ns_by_seq", {})
+        for stamp, delay, seq in row["commit_latency_samples"]:
+            if mode == "commit":
+                yield stamp, delay
+            elif str(seq) in waits:
+                yield stamp, delay + waits[str(seq)]
+
+
 @dataclass
 class Run:
     name: str
@@ -45,6 +59,8 @@ class Run:
         common.update({key: workload[key] for key in (
             "duration_s", "query_percent", "add_percent", "key_space", "queue_capacity",
         )})
+        common.update(operations_per_iteration=workload.get("operations_per_iteration", 32),
+                      iteration_wait_ms=workload.get("iteration_wait_ms", 1))
         return json.dumps(common, sort_keys=True)
 
     @property
@@ -52,11 +68,20 @@ class Run:
         return {replica: sample for replica, samples in self.samples.items()
                 for sample in samples if sample["drained"]}
 
-    def latencies_ms(self, include_uncommitted=False, *, start=None, end=None):
-        delays = [latency / 1_000_000 for samples in self.samples.values() for sample in samples
-                  for stamp, latency, _ in sample["commit_latency_samples"]
+    @property
+    def has_queue_waits(self):
+        rows = [row for samples in self.samples.values() for row in samples]
+        return (any("queue_wait_ns_by_seq" in row for row in rows)
+                and all("queue_wait_ns_by_seq" in row or not row["commit_latency_samples"]
+                        for row in rows))
+
+    def latencies_ms(self, include_uncommitted=False, *, start=None, end=None, mode="commit"):
+        if mode == "queue_commit" and not self.has_queue_waits:
+            return []
+        delays = [latency / 1_000_000 for samples in self.samples.values()
+                  for stamp, latency in latency_observations(samples, mode)
                   if (start is None or stamp > start * NS) and (end is None or stamp <= end * NS)]
-        if include_uncommitted:
+        if include_uncommitted and mode == "commit":
             for seal, updates in self.uncommitted.values():
                 if (start is None or seal > start * NS) and (end is None or seal <= end * NS):
                     delays.extend((seal - dequeue) / 1_000_000 for dequeue, _ in updates)
@@ -107,6 +132,13 @@ def read_run(root, directory):
             records[-1]["committed_local_updates"] if records else 0
         ):
             raise ValueError(f"replica {replica} has missing latency samples")
+        for row in records:
+            if "queue_wait_ns_by_seq" in row:
+                waits = row["queue_wait_ns_by_seq"]
+                if (not isinstance(waits, dict)
+                        or set(waits) != {str(seq) for _, _, seq in row["commit_latency_samples"]}
+                        or any(type(wait) is not int or wait < 0 for wait in waits.values())):
+                    raise ValueError(f"replica {replica} has inconsistent queue waiting samples")
         if version >= 3 and replica != fault:
             final = records[-1]
             expected = final["processed_updates"] - final["committed_local_updates"]
@@ -175,13 +207,13 @@ def achieved_throughput(run, start=None, end=None):
     return (counter(finish) - counter(begin)) / (finish - begin)
 
 
-def achieved_latencies_ms(run, include_uncommitted=False, start=None, end=None):
+def achieved_latencies_ms(run, include_uncommitted=False, start=None, end=None, *, mode="commit"):
     if start is None and end is None:
-        return run.latencies_ms(include_uncommitted)
+        return run.latencies_ms(include_uncommitted, mode=mode)
     interval = measurement_interval(run, start, end)
     if interval is None:
         return []
-    return run.latencies_ms(include_uncommitted, start=interval[0], end=interval[1])
+    return run.latencies_ms(include_uncommitted, start=interval[0], end=interval[1], mode=mode)
 
 
 def summary(run, start=None, end=None):

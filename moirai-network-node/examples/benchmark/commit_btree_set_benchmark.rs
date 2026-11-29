@@ -28,24 +28,20 @@ use std::{
     io::{self, Write},
     net::ToSocketAddrs,
     num::NonZeroU64,
-    sync::{
-        atomic::Ordering,
-        mpsc::{self, TryRecvError},
-    },
+    sync::{atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use super::{
     control::{Control, Phase},
-    measurement::{Measured, Resources, unix_ms},
+    measurement::{LocalTiming, Measured, Resources, unix_ms},
     workload::{Operation, Workload},
 };
 
 pub type Child = POLog<CommitBTreeSet<u32>, BTreeSet<TaggedOp<Update>>>;
 pub type Update = SetUpdate<u32>;
 type Log<A> = CommitmentLog<Child, Measured<A>>;
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -217,22 +213,18 @@ where
         }
 
         let mut drained = false;
-        let mut queue_busy = false;
         if phase == Phase::Running {
-            let poll_at = Instant::now() + POLL_INTERVAL;
-            while node.client_admission_open() {
-                let operation = match receive.try_recv() {
-                    Ok(operation) => operation,
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                };
-                let dequeued_at = Instant::now();
-                match operation {
+            let mut batch = config.workload.batch();
+            while let Some((queued, dequeued_at)) =
+                batch.next(&receive, || node.client_admission_open())
+            {
+                match queued.operation {
                     Operation::Contains(key) => {
                         black_box(node.replica().query(&Contains(key)));
                         queries += 1;
                     }
                     Operation::Add(_) | Operation::Remove(_) => {
-                        let update = match operation {
+                        let update = match queued.operation {
                             Operation::Add(key) => Update::Add(key),
                             Operation::Remove(key) => Update::Remove(key),
                             Operation::Contains(_) => unreachable!(),
@@ -241,16 +233,14 @@ where
                             .state_mut()
                             .protocol_mut()
                             .observer
-                            .dequeued_at = Some(dequeued_at);
+                            .local_timing = Some(LocalTiming {
+                            enqueued_at: queued.enqueued_at,
+                            dequeued_at,
+                        });
                         node.broadcast(update)?;
                         updates += 1;
                         next_noop = Instant::now() + idle;
                     }
-                }
-                // A continuous producer must leave time for network and commit polling.
-                if Instant::now() >= poll_at {
-                    queue_busy = true;
-                    break;
                 }
             }
             if producer.as_ref().is_some_and(|worker| worker.is_finished()) {
@@ -282,6 +272,8 @@ where
             let network_diagnostics = json!({
                 "outgoing": node.transport().diagnostics(),
                 "peers": node.transport().connection_diagnostics(),
+                "ingress_congested": node.transport().ingress_congested(),
+                "outbound_worker_failed": node.transport().outbound_worker_failed(),
                 "client_admission_pauses": node.client_admission_pauses(),
             });
             let observer = &mut node.replica_mut().state_mut().protocol_mut().observer;
@@ -296,10 +288,12 @@ where
                     "committed_updates":observer.committed_updates,
                     "committed_local_updates":observer.committed_local_updates,
                     "commit_latency_samples":observer.latency_samples,
+                    "queue_wait_ns_by_seq":observer.queue_wait_ns_by_seq,
                     "drained":drained, "final":final_sample,
                 })
             );
             observer.latency_samples.clear();
+            observer.queue_wait_ns_by_seq.clear();
             if final_sample {
                 // Keep the seal record small when a protocol leaves a long backlog.
                 let mut pending = observer.uncommitted_local().peekable();
@@ -339,8 +333,6 @@ where
             io::stdout().flush()?;
             *control.phase.lock().unwrap() = Phase::Sealed;
         }
-        if !queue_busy {
-            thread::sleep(POLL_INTERVAL);
-        }
+        thread::sleep(config.workload.iteration_wait());
     }
 }

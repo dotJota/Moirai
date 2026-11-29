@@ -51,13 +51,17 @@ fn persistent_link_carries_large_frames_both_ways_and_enforces_frame_limit() {
     let (mut a, mut b) = pair();
     connect(&mut a, &mut b);
     let bytes: Arc<[u8]> = vec![42; MAX_FRAME_BYTES].into();
-    for _ in 0..4 {
-        a.send(10, bytes.clone()).unwrap();
-    }
+    let mut submitted = 0;
     b.send(2, Arc::from(&b"reply"[..])).unwrap();
     let mut received = 0;
     let mut reply = false;
     eventually(|| {
+        if submitted < 4 {
+            match a.send(10, bytes.clone()) {
+                Ok(()) => submitted += 1,
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+        }
         for packet in a.poll().unwrap() {
             assert_eq!(packet.peer, 10);
             assert_eq!(packet.bytes, b"reply");
@@ -185,4 +189,50 @@ fn membership_mismatches_are_rejected_during_handshake() {
         assert!(b.poll().unwrap().is_empty());
     }
     assert!(!b.is_connected(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nonreading_receiver_accumulates_tcp_backlog_while_another_peer_drains() {
+    use std::io::Read;
+
+    let mut transport = TcpTransport::bind(
+        3,
+        "127.0.0.1:0",
+        &[peer(1, "127.0.0.1:1"), peer(2, "127.0.0.1:1")],
+    )
+    .unwrap();
+    let mut slow = TcpStream::connect(transport.local_addr().unwrap()).unwrap();
+    socket2::SockRef::from(&slow)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let mut fast = TcpStream::connect(transport.local_addr().unwrap()).unwrap();
+    for (id, stream) in [(1, &mut slow), (2, &mut fast)] {
+        stream
+            .write_all(&frame(&[b'M', b'R', b'N', b'1', 0, id, 0, 1, 0, 2, 0, 3]))
+            .unwrap();
+    }
+    eventually(|| {
+        transport.poll().unwrap();
+        transport.is_connected(1) && transport.is_connected(2)
+    });
+    transport.send(1, vec![42; MAX_FRAME_BYTES].into()).unwrap();
+    eventually(|| {
+        transport.poll().unwrap();
+        let sample = transport.connection_diagnostics().remove(0);
+        sample.writer.broadcast_frames_accepted == 1
+            && sample.outstanding.broadcast_queued_frames == 0
+            && sample.outstanding.active_frame.is_none()
+            && sample.tcp.unwrap().send_queue_bytes.unwrap() >= 65_536
+            && transport.blocks_admission(1)
+    });
+    assert!(!transport.blocks_admission(2));
+    transport
+        .send_recovery(2, Arc::from(&b"repair"[..]), false)
+        .unwrap();
+    fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut data = [0; 26]; // 16-byte handshake followed by a ten-byte recovery frame.
+    fast.read_exact(&mut data).unwrap();
+    assert_eq!(&data[16..], frame(b"repair"));
+    transport.shutdown();
 }

@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from benchmark_plots import PlotOptions, TITLES, comparison_plots, timelines
-from benchmark_results import load_runs, measurement_interval, summary
+from benchmark_results import LATENCY_LABELS, load_runs, measurement_interval, summary
 
 
 def select(name, label, choices, current):
@@ -53,6 +53,7 @@ def describe_conditions(conditions):
     return (
         f'Benchmark v{config["benchmark_version"]}, {config["duration_s"]} s, {config["query_percent"]}% queries, {config["add_percent"]}% adds, '
         f'{config["key_space"]} keys, queue {config["queue_capacity"]}, {fault}, '
+        f'batch {config.get("operations_per_iteration", 32)}, wait {config.get("iteration_wait_ms", 1)} ms, '
         f'sample {config["sample_interval_ms"]} ms, grace {config["grace_s"]} s, '
         f'interface {config["network_interface"]}, {network}, pull {settings["pull_interval_ms"]} ms / '
         f'{settings["pull_peer_count"]} peers, no-op {settings["noop_interval_ms"]} ms, '
@@ -129,7 +130,12 @@ def page(root, query, sweep, interactive=True):
         controls.append(select("timeline", "Timeline view",
                                [("", "Protocol averages across all matching runs")]
                                + [(run.name, run.name) for run in compatible], selected if individual else ""))
+        mode = get("latency_mode", "commit")
+        if mode not in LATENCY_LABELS:
+            mode = "commit"
+        controls.append(select("latency_mode", "Latency mode", list(LATENCY_LABELS.items()), mode))
         options = PlotOptions(
+            latency_mode=mode,
             style="bar" if get("style", "line") == "bar" else "line",
             window=number(get("window", "1"), 1.0, 0.01),
             step=number(get("step", "0.5"), 0.5, 0.01),
@@ -178,7 +184,13 @@ def page(root, query, sweep, interactive=True):
         controls.append(select("include_uncommitted", "Updates still pending at seal",
                                [("", "Exclude"), ("yes", "Include")],
                                "yes" if options.include_uncommitted else ""))
-        if options.include_uncommitted:
+        if mode == "queue_commit":
+            missing = sorted(run.name for run in matching if not run.has_queue_waits)
+            if missing:
+                notes.append("Queue waiting unavailable for these runs: " + ", ".join(missing))
+            if options.include_uncommitted:
+                notes.append("Queue + commit latency covers completed updates. Pending updates still appear in the dequeue-rate series where available.")
+        if options.include_uncommitted and mode == "commit":
             if any(run.version < 3 for run in matching):
                 notes.append("These older logs lack per-operation records for updates pending at seal.")
             else:

@@ -104,8 +104,8 @@ impl WriterState {
 
 #[derive(Default, Serialize)]
 pub struct WriterGauges {
-    pub broadcast_channel_depth: usize,
-    pub recovery_channel_depth: usize,
+    pub broadcast_queued_frames: usize,
+    pub recovery_queued_frames: usize,
     pub oldest_broadcast_age_ns: Option<u64>,
     pub oldest_recovery_age_ns: Option<u64>,
     pub active_frame: Option<ActiveFrame>,
@@ -121,15 +121,11 @@ pub struct ActiveFrame {
 }
 
 impl WriterState {
-    pub fn snapshot(
-        &self,
-        pending: Option<Instant>,
-        now: Instant,
-    ) -> (WriterCounters, WriterGauges) {
+    pub fn snapshot(&self, now: Instant) -> (WriterCounters, WriterGauges) {
         let age = |start| nanos(now.saturating_duration_since(start));
         let active = self.active;
         let oldest = |queued, active| [queued, active].into_iter().flatten().min();
-        let broadcast = oldest(self.broadcast.front().copied(), pending);
+        let broadcast = self.broadcast.front().copied();
         let outstanding = |queued, class| {
             oldest(
                 queued,
@@ -147,8 +143,8 @@ impl WriterState {
         (
             totals,
             WriterGauges {
-                broadcast_channel_depth: self.broadcast.len(),
-                recovery_channel_depth: self.recovery.len(),
+                broadcast_queued_frames: self.broadcast.len(),
+                recovery_queued_frames: self.recovery.len(),
                 oldest_broadcast_age_ns: outstanding(broadcast, TrafficClass::Broadcast),
                 oldest_recovery_age_ns: outstanding(
                     self.recovery.front().copied(),
@@ -179,6 +175,12 @@ pub struct ConnectionDiagnostics {
     #[serde(flatten)]
     pub outstanding: WriterGauges,
     pub tcp: Option<TcpDiagnostics>,
+    pub broadcast_queued_bytes: usize,
+    pub recovery_queued_bytes: usize,
+    pub accounted_outstanding_bytes: usize,
+    pub congested: bool,
+    pub congestion_transitions: u64,
+    pub tcp_accounting_available: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -195,6 +197,29 @@ pub struct TcpDiagnostics {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn send_queue_bytes(socket: &TcpStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    output_queue(socket.as_raw_fd(), libc::TIOCOUTQ)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn send_queue_bytes(_socket: &TcpStream) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn output_queue(fd: std::os::fd::RawFd, request: libc::Ioctl) -> Option<u32> {
+    let mut bytes: libc::c_int = 0;
+    // Linux output-queue ioctls write one int.
+    let status = unsafe { libc::ioctl(fd, request, &mut bytes) };
+    if status == 0 {
+        u32::try_from(bytes).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn tcp_state(socket: &TcpStream) -> Option<TcpDiagnostics> {
     use std::os::fd::AsRawFd;
     Some(linux_tcp_state(socket.as_raw_fd()))
@@ -204,12 +229,6 @@ pub(super) fn tcp_state(socket: &TcpStream) -> Option<TcpDiagnostics> {
 fn linux_tcp_state(fd: std::os::fd::RawFd) -> TcpDiagnostics {
     use std::mem::{offset_of, size_of};
 
-    let queue = |request| {
-        let mut bytes: libc::c_int = 0;
-        // Both Linux output-queue ioctls write one int.
-        let status = unsafe { libc::ioctl(fd, request, &mut bytes) };
-        (status == 0).then(|| u32::try_from(bytes).ok()).flatten()
-    };
     // Linux SIOCOUTQNSD reports only bytes not yet transmitted.
     const SIOCOUTQNSD: libc::Ioctl = 0x894b;
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
@@ -231,8 +250,8 @@ fn linux_tcp_state(fd: std::os::fd::RawFd) -> TcpDiagnostics {
         };
     }
     TcpDiagnostics {
-        send_queue_bytes: queue(libc::TIOCOUTQ),
-        not_sent_bytes: queue(SIOCOUTQNSD),
+        send_queue_bytes: output_queue(fd, libc::TIOCOUTQ),
+        not_sent_bytes: output_queue(fd, SIOCOUTQNSD),
         unacked_segments: field!(tcpi_unacked),
         total_retransmissions: field!(tcpi_total_retrans),
         smoothed_rtt_us: field!(tcpi_rtt),
@@ -277,7 +296,7 @@ mod tests {
         state.accepted(4, false);
         state.accepted(2, true);
         state.start_wait(at(10));
-        let (totals, gauges) = state.snapshot(None, at(30));
+        let (totals, gauges) = state.snapshot(at(30));
         assert_eq!(totals.recovery_frames_accepted, 0);
         assert_eq!(totals.recovery_payload_bytes_accepted, 2);
         assert_eq!(totals.socket_bytes_accepted, 6);
@@ -286,10 +305,10 @@ mod tests {
         assert_eq!(gauges.current_writability_wait_ns, Some(20));
         assert_eq!(gauges.oldest_recovery_age_ns, Some(30));
         assert_eq!(gauges.active_frame.unwrap().remaining_bytes, 4);
-        assert_eq!(state.snapshot(None, at(40)).0.writability_wait_ns, 30);
+        assert_eq!(state.snapshot(at(40)).0.writability_wait_ns, 30);
         state.finish_wait(at(50));
         state.accepted(4, true);
-        let (totals, gauges) = state.snapshot(None, at(80));
+        let (totals, gauges) = state.snapshot(at(80));
         assert_eq!(totals.writability_wait_ns, 40);
         assert_eq!(totals.recovery_frames_accepted, 1);
         assert!(!gauges.waiting_for_writability);

@@ -51,6 +51,10 @@ through its last periodic sample. The configured commitment quorum or
 membership still applies. A run can finish with pending updates, such as
 after a timestamp-stability participant fails.
 
+The workload settings `operations_per_iteration` and `iteration_wait_ms`
+default to 32 and 1. They control the benchmark workload consumer's dequeue
+batch and its wait after each active iteration.
+
 The experiment JSON controls the replica count, protocol, image, TCP
 pull and idle timing, event-oracle timeout, workload composition and
 rate, sample interval, measured network interface, start and drain

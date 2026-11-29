@@ -6,9 +6,10 @@
   "replica_settings": {
     "pull_interval_ms": 500,
     "pull_peer_count": 1,
-    "broadcast_channel_capacity": 64,
-    "broadcast_pending_capacity": 256,
-    "recovery_queue_capacity": 16,
+    "outbound_broadcast_bytes": 2097152,
+    "outbound_high_bytes": 16384,
+    "outbound_resume_bytes": 8192,
+    "outbound_quantum_bytes": 16384,
     "recovery_max_events": 128,
     "recovery_max_bytes": 262144,
     "noop_interval_ms": 300,
@@ -21,6 +22,8 @@
     "add_percent": 50,
     "key_space": 1024,
     "queue_capacity": 4096,
+    "operations_per_iteration": 32,
+    "iteration_wait_ms": 1,
     "seed": 42
   },
   "sample_interval_ms": 1000,

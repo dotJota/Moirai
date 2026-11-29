@@ -7,7 +7,7 @@ use moirai_protocol::{
 };
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     os::raw::{c_int, c_long},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -18,7 +18,8 @@ use super::replica::{Child, Update};
 #[derive(Default)]
 pub struct Observer {
     pub start: Option<Instant>,
-    pub dequeued_at: Option<Instant>,
+    pub local_timing: Option<LocalTiming>,
+    pub queue_wait_ns_by_seq: BTreeMap<usize, u64>,
     pub committed_updates: u64,
     pub committed_local_updates: u64,
     pub latency_samples: Vec<(u64, u64, usize)>,
@@ -32,7 +33,7 @@ impl Observer {
             .iter()
             .flatten()
             .filter_map(|pending| {
-                let dequeued = pending.dequeued_at?;
+                let dequeued = pending.timing?.dequeued_at;
                 Some((
                     dequeued.duration_since(self.start?).as_nanos() as u64,
                     pending.seq,
@@ -41,9 +42,43 @@ impl Observer {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct LocalTiming {
+    pub enqueued_at: Instant,
+    pub dequeued_at: Instant,
+}
+
+impl Observer {
+    fn take_committed(&mut self, origin: usize, seq: usize) -> Option<Pending> {
+        let pending = self.pending_by_origin.get_mut(origin)?;
+        // Causal delivery keeps each origin's updates in sequence order.
+        if pending.front()?.seq <= seq {
+            pending.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn record_local(&mut self, seq: usize, timing: LocalTiming, start: Instant, now: Instant) {
+        self.committed_local_updates += 1;
+        self.latency_samples.push((
+            now.duration_since(start).as_nanos() as u64,
+            now.duration_since(timing.dequeued_at).as_nanos() as u64,
+            seq,
+        ));
+        self.queue_wait_ns_by_seq.insert(
+            seq,
+            timing
+                .dequeued_at
+                .duration_since(timing.enqueued_at)
+                .as_nanos() as u64,
+        );
+    }
+}
+
 struct Pending {
     seq: usize,
-    dequeued_at: Option<Instant>,
+    timing: Option<LocalTiming>,
 }
 
 #[derive(Default)]
@@ -94,13 +129,13 @@ impl<A: AtomicBroadcastProtocol<Child>> AtomicBroadcastProtocol<Child> for Measu
                     .pending_by_origin
                     .resize_with(origin + 1, VecDeque::new);
             }
-            let dequeued_at = self.observer.dequeued_at.take();
-            if dequeued_at.is_some() {
+            let timing = self.observer.local_timing.take();
+            if timing.is_some() {
                 self.observer.local_origin = Some(origin);
             }
             self.observer.pending_by_origin[origin].push_back(Pending {
                 seq: event.id().seq(),
-                dequeued_at,
+                timing,
             });
         }
         self.inner.ab_handler(event, ctx);
@@ -126,23 +161,13 @@ impl<A: AtomicBroadcastProtocol<Child>> AtomicBroadcastProtocol<Child> for Measu
         let now = Instant::now();
         let observer = &mut self.observer;
         for (origin, seq) in frontier.iter() {
-            let Some(pending) = observer.pending_by_origin.get_mut(origin.0) else {
-                continue;
-            };
-            // Causal delivery keeps each origin's updates in sequence order.
-            while pending.front().is_some_and(|update| update.seq <= seq) {
-                let update = pending.pop_front().unwrap();
+            while let Some(update) = observer.take_committed(origin.0, seq) {
                 let Some(start) = observer.start else {
                     continue;
                 };
                 observer.committed_updates += 1;
-                if let Some(dequeued_at) = update.dequeued_at {
-                    observer.committed_local_updates += 1;
-                    observer.latency_samples.push((
-                        now.duration_since(start).as_nanos() as u64,
-                        now.duration_since(dequeued_at).as_nanos() as u64,
-                        update.seq,
-                    ));
+                if let Some(timing) = update.timing {
+                    observer.record_local(update.seq, timing, start, now);
                 }
             }
         }
@@ -219,4 +244,57 @@ pub fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_batch_committed_at_seal_retains_each_updates_own_queue_wait() {
+        let start = Instant::now();
+        let at = |ns| start + Duration::from_nanos(ns);
+        let mut observer = Observer {
+            start: Some(start),
+            ..Observer::default()
+        };
+        observer.pending_by_origin.push(VecDeque::from([
+            Pending {
+                seq: 4,
+                timing: Some(LocalTiming {
+                    enqueued_at: at(10),
+                    dequeued_at: at(40),
+                }),
+            },
+            Pending {
+                seq: 6,
+                timing: Some(LocalTiming {
+                    enqueued_at: at(20),
+                    dequeued_at: at(50),
+                }),
+            },
+            Pending {
+                seq: 8,
+                timing: Some(LocalTiming {
+                    enqueued_at: at(40),
+                    dequeued_at: at(60),
+                }),
+            },
+        ]));
+        assert!(observer.take_committed(0, 3).is_none());
+        while let Some(update) = observer.take_committed(0, 6) {
+            observer.record_local(update.seq, update.timing.unwrap(), start, at(100));
+        }
+        assert_eq!(observer.latency_samples, [(100, 60, 4), (100, 50, 6)]);
+        assert_eq!(
+            observer.queue_wait_ns_by_seq,
+            BTreeMap::from([(4, 30), (6, 30)])
+        );
+        assert_eq!(observer.uncommitted_local().collect::<Vec<_>>(), [(60, 8)]);
+        assert_eq!(
+            serde_json::to_value(observer.queue_wait_ns_by_seq).unwrap(),
+            serde_json::json!({"4": 30, "6": 30})
+        );
+    }
 }

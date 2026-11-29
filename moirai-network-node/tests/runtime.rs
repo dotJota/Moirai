@@ -374,9 +374,10 @@ fn configuration_validates_ids_timers_and_legacy_launcher_fields() {
     parsed.validate().unwrap();
     assert_eq!(parsed.event_timeout_ms.get(), 42);
     assert_eq!(parsed.noop_interval_ms.unwrap().get(), 1000);
-    assert_eq!(parsed.broadcast_channel_capacity.get(), 64);
-    assert_eq!(parsed.broadcast_pending_capacity.get(), 64);
-    assert_eq!(parsed.recovery_queue_capacity.get(), 16);
+    assert_eq!(parsed.outbound_broadcast_bytes.get(), 2097152);
+    assert_eq!(parsed.outbound_high_bytes.get(), 65536);
+    assert_eq!(parsed.outbound_resume_bytes.get(), 32768);
+    assert_eq!(parsed.outbound_quantum_bytes.get(), 16384);
     assert_eq!(parsed.recovery_max_events.get(), 128);
     assert_eq!(parsed.recovery_max_bytes.get(), 256 * 1024);
     for (field, value) in [
@@ -385,9 +386,10 @@ fn configuration_validates_ids_timers_and_legacy_launcher_fields() {
         ("pull_interval_ms", json!(0)),
         ("http_optimistic_limit", json!(0)),
         ("http_consistent_limit", json!(0)),
-        ("broadcast_channel_capacity", json!(0)),
-        ("broadcast_pending_capacity", json!(0)),
-        ("recovery_queue_capacity", json!(0)),
+        ("outbound_broadcast_bytes", json!(0)),
+        ("outbound_high_bytes", json!(0)),
+        ("outbound_resume_bytes", json!(0)),
+        ("outbound_quantum_bytes", json!(0)),
         ("recovery_max_events", json!(0)),
         ("recovery_max_bytes", json!(0)),
     ] {
@@ -396,9 +398,10 @@ fn configuration_validates_ids_timers_and_legacy_launcher_fields() {
         assert!(serde_json::from_value::<Config>(invalid).is_err());
     }
     for (field, maximum) in [
-        ("broadcast_channel_capacity", 65_536),
-        ("broadcast_pending_capacity", 65_536),
-        ("recovery_queue_capacity", 65_536),
+        ("outbound_broadcast_bytes", 67108864),
+        ("outbound_high_bytes", 67108864),
+        ("outbound_resume_bytes", 67108863),
+        ("outbound_quantum_bytes", 1048576),
         ("recovery_max_events", 65_536),
         ("recovery_max_bytes", MAX_FRAME_BYTES),
     ] {

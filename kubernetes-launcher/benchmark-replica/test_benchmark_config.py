@@ -52,14 +52,34 @@ class NetworkLimitTests(unittest.TestCase):
         for key, (default, maximum) in REPLICA_LIMITS.items():
             with self.subTest(key=key):
                 config = copy.deepcopy(self.config)
+                if key == 'outbound_resume_bytes':
+                    config['replica_settings']['outbound_high_bytes'] = REPLICA_LIMITS['outbound_high_bytes'][0]
                 config['replica_settings'].pop(key, None)
                 self.assertEqual(replica_config(validate(config), 0)['replica'][key], default)
                 config['replica_settings'][key] = maximum
+                if key == 'outbound_resume_bytes':
+                    config['replica_settings']['outbound_high_bytes'] = maximum + 1
                 self.assertEqual(replica_config(validate(config), 0)['replica'][key], maximum)
                 for invalid in (0, True, maximum + 1):
                     config['replica_settings'][key] = invalid
                     with self.assertRaises(ValueError):
                         validate(config)
+
+    def test_workload_batch_settings_default_and_pass_through(self):
+        config = copy.deepcopy(self.config)
+        workload = config["workload"]
+        for key, default, limit in (("operations_per_iteration", 32, 1_000_000),
+                                    ("iteration_wait_ms", 1, 60_000)):
+            with self.subTest(key=key):
+                workload.pop(key, None)
+                self.assertEqual(replica_config(validate(config), 0)["workload"][key], default)
+                workload[key] = 5
+                self.assertEqual(replica_config(validate(config), 0)["workload"][key], 5)
+                for invalid in (0, True, limit + 1):
+                    workload[key] = invalid
+                    with self.assertRaises(ValueError):
+                        validate(config)
+                workload[key] = default
 
     def test_rejects_invalid_limits(self):
         for key in ('rate_kbit_s', 'burst_bytes', 'latency_ms'):

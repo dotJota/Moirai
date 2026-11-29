@@ -43,8 +43,8 @@ peer ports are derived by adding one to each configured replication port. See it
 One owner thread holds the core `Replica<L, Tcsb<L::Update>>`. Each iteration
 processes incoming network messages and bounded client work, sends periodic
 pulls/idle no-ops, resolves commitment waits, and optionally samples log memory.
-The replica state stays on the owner thread. Each TCP connection has its own
-writer thread, and the owner handles nonblocking reads and queue submission.
+The replica state stays on the owner thread. One outbound worker serves each TCP transport.
+The owner handles nonblocking reads, connection lifecycle and queue submission.
 
 | Module | Responsibility |
 | --- | --- |
@@ -146,9 +146,10 @@ the replica owner thread.
   "peers": [{"replica_id": 2, "replica_name": "b", "address": "127.0.0.1:19003"}],
   "pull_interval_ms": 500,
   "pull_peer_count": 1,
-  "broadcast_channel_capacity": 64,
-  "broadcast_pending_capacity": 64,
-  "recovery_queue_capacity": 16,
+  "outbound_broadcast_bytes": 2097152,
+  "outbound_high_bytes": 65536,
+  "outbound_resume_bytes": 32768,
+  "outbound_quantum_bytes": 16384,
   "recovery_max_events": 128,
   "recovery_max_bytes": 262144,
   "noop_interval_ms": 1000,
@@ -276,35 +277,67 @@ the HTTP result records that the update was applied.
 
 | Setting | Default | Limit |
 | --- | ---: | --- |
-| `broadcast_channel_capacity` | 64 | Frames per peer in the writer channel |
-| `broadcast_pending_capacity` | 64 | Frames per peer pending on the owner |
-| `recovery_queue_capacity` | 16 | Pull or response frames per peer in the writer channel |
+| `outbound_broadcast_bytes` | 2097152 | Hard application broadcast bytes per peer, including ingress, active bytes and prefixes |
+| `outbound_high_bytes` | 65536 | Total accounted bytes at which a peer becomes congested |
+| `outbound_resume_bytes` | 32768 | Total accounted bytes at or below which congestion clears |
+| `outbound_quantum_bytes` | 16384 | Maximum bytes accepted in one peer visit |
 | `recovery_max_events` | 128 | Events per response |
 | `recovery_max_bytes` | 262144 | Serialized payload bytes per response, with the singleton exception below |
 
-The four frame and event limits accept values from 1 to 65536. The byte
-budget accepts values from 1 to 1048576. These settings are optional.
+The broadcast limit accepts 1048580 to 67108864 bytes, enough for a legal
+maximum frame and its prefix. Watermarks are positive and the resume
+watermark must be smaller than the high watermark, which is capped at 64 MiB.
+The quantum accepts 1 to 1048576 bytes. Recovery bounds are unchanged.
+The old three frame-capacity settings are ignored in legacy JSON. The node
+and launcher use the optional byte settings above.
 
-When the broadcast channel fills, the owner appends to the peer's pending
-FIFO. New broadcasts join the tail while that FIFO has entries. Every poll
-offers up to 16 pending frames per peer and stops at the first full channel for
-that peer. A full pending FIFO skips the push for that peer. The event keeps
-its sequence number and remains available for recovery.
+The owner submits one shared payload and its current destination connection
+tokens to a 256-command mailbox. It reserves framed bytes against each
+destination before submission. This covers work in the mailbox, the worker's
+current batch and the worker's queues. A saturated mailbox pauses admission
+independently of peer counts. One broadcast already applied locally can be
+retained and retried on subsequent owner polls. Further pushes while that
+retry is pending, and pushes rejected by a per-peer limit, are counted and
+remain recoverable by pulls. Attach, detach and shutdown use separate
+coalesced control state. Recovery has its own fixed reservation of 1048580
+application bytes per peer, so queued broadcasts cannot exhaust it. Unsent
+pull requests are coalesced per connection.
 
-With `n` replicas including the local one and majority `q = floor(n/2) + 1`,
-a peer blocks admission when its broadcast FIFO has pending entries or its
-writer is unavailable. At `n - q + 1` blocking peers (rounded-up half the
-membership), the owner pauses client dequeue. Admission resumes as soon as
-the count falls below that threshold. A solo replica always admits work.
-Network reception, commitment, recovery, administrative requests and
-protocol no-ops continue during a pause. Timestamp-stability commitment still
+Per-peer outstanding bytes include reserved queued bytes, the remaining
+active frame (including a handshake) and Linux TIOCOUTQ bytes. TIOCOUTQ
+includes unsent and unacknowledged data. Bytes accepted by a write move
+from active to a provisional TCP count in one accounting update. A successful
+kernel sample replaces both the previous kernel value and provisional bytes.
+Failed samples retain the previous estimate and recent writes. On platforms
+without Linux TIOCOUTQ support, admission uses application bytes only and
+the kernel gauge is unavailable. The 64 KiB default accommodates some healthy
+bytes in flight and the 32 KiB resume point reduces toggling. Small watermarks
+can limit throughput on high-RTT paths.
+
+With `n` replicas including the local one, the owner pauses client dequeue
+when `ceil(n/2)` remote peers are unavailable or congested. A minority can
+lag while admission continues. Reception, recovery, commitment, administration
+and protocol no-ops continue during pauses. Timestamp-stability still
 requires progress from every member.
 
-A single writer alternates broadcast and recovery frames whenever both classes
-are ready. It uses the available class when the other is empty. A full
-recovery channel rejects new traffic for a later pull, and a pull already
-queued for the same peer can absorb another unsent request. The owner retains
-one incoming pull per peer and processes up to four per tick.
+The worker processes up to 32 commands, then visits up to 32 peers with a rotating
+start position and at most 32 write attempts and one quantum per peer.
+WouldBlock yields immediately. On Unix the worker waits for ready sockets
+and a wakeup descriptor, and it refreshes kernel queue estimates on a 5 ms
+timer. The admission watermark never disables writes. The worker leaves
+TCP submission capacity to the OS and applies the same peer quantum to both
+traffic classes combined.
+
+Within a peer, the scheduler alternates byte credit at frame boundaries.
+When both queues have work it selects the class with fewer charged bytes
+and charges the complete framed length. The difference stays bounded by
+one maximum frame while both classes have work. When only one class is
+queued it can use the full allowance and the balance resets. An active
+frame keeps the stream until it finishes, so a large recovery frame can
+delay a broadcast on that connection across several visits. Fair socket
+submission does not guarantee fair physical transmission or commitment.
+
+The owner retains one incoming pull per peer and processes up to four per tick.
 
 A response takes one snapshot of the responder's delivered clock. It selects
 only events whose complete clocks fit under that snapshot. Selection
@@ -315,16 +348,14 @@ the configured byte budget, it sends that event as a singleton up to the hard
 1 MiB limit. If the batch clock would push it past the hard limit, the writer
 sends the original event format on the recovery channel.
 
-Disconnecting cancels the old writer and discards its in-flight frame,
-channels and pending FIFO. A replacement connection starts with a fresh
-handshake and empty queues. Periodic pulls repair gaps from retained history.
-Bounded transmission queues do not bound retained history when commitment or
-causal stability stops.
+Disconnecting retires a connection token and discards its queued and partial
+frames. A replacement starts with a fresh handshake and accounting. An old
+token cannot send frames or report failure on a replacement stream. Periodic
+pulls repair gaps from retained history. Retained protocol history can grow
+if commitment or causal stability stalls.
 
-`TcpTransport::peer_diagnostics` and `TcpTransport::diagnostics` expose the
-current broadcast pending depth and cumulative skipped pushes, failed recovery
-enqueues, connection failures and writer failures. `Node::client_admission_pauses`
-counts transitions into the paused state.
+The benchmark records per-peer queue, TCP, and admission diagnostics.
+See the [benchmark diagnostics](examples/benchmark/README.md#per-peer-network-diagnostics).
 
 There is no persistent storage, state transfer, dynamic membership, encryption,
 or authentication. Use trusted peers. A replica that loses its in-memory state

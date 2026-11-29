@@ -31,12 +31,14 @@ pub struct Config {
     pub pull_interval_ms: NonZeroU64,
     #[serde(default = "one")]
     pub pull_peer_count: usize,
-    #[serde(default = "broadcast_capacity")]
-    pub broadcast_channel_capacity: NonZeroUsize,
-    #[serde(default = "broadcast_capacity")]
-    pub broadcast_pending_capacity: NonZeroUsize,
-    #[serde(default = "recovery_capacity")]
-    pub recovery_queue_capacity: NonZeroUsize,
+    #[serde(default = "outbound_broadcast_bytes")]
+    pub outbound_broadcast_bytes: NonZeroUsize,
+    #[serde(default = "outbound_high_bytes")]
+    pub outbound_high_bytes: NonZeroUsize,
+    #[serde(default = "outbound_resume_bytes")]
+    pub outbound_resume_bytes: NonZeroUsize,
+    #[serde(default = "outbound_quantum_bytes")]
+    pub outbound_quantum_bytes: NonZeroUsize,
     #[serde(default = "recovery_max_events")]
     pub recovery_max_events: NonZeroUsize,
     #[serde(default = "recovery_max_bytes")]
@@ -63,11 +65,17 @@ pub struct Config {
 fn one() -> usize {
     1
 }
-pub(crate) fn broadcast_capacity() -> NonZeroUsize {
-    NonZeroUsize::new(64).unwrap()
+fn outbound_broadcast_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(2097152).unwrap()
 }
-pub(crate) fn recovery_capacity() -> NonZeroUsize {
-    NonZeroUsize::new(16).unwrap()
+fn outbound_high_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(65536).unwrap()
+}
+fn outbound_resume_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(32768).unwrap()
+}
+fn outbound_quantum_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(16384).unwrap()
 }
 fn recovery_max_events() -> NonZeroUsize {
     NonZeroUsize::new(128).unwrap()
@@ -105,14 +113,12 @@ impl Config {
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        if [
-            self.broadcast_channel_capacity,
-            self.broadcast_pending_capacity,
-            self.recovery_queue_capacity,
-            self.recovery_max_events,
-        ]
-        .iter()
-        .any(|limit| limit.get() > 65_536)
+        if !(MAX_FRAME_BYTES + 4..=64 * MAX_FRAME_BYTES)
+            .contains(&self.outbound_broadcast_bytes.get())
+            || self.outbound_resume_bytes >= self.outbound_high_bytes
+            || self.outbound_high_bytes.get() > 64 * MAX_FRAME_BYTES
+            || self.outbound_quantum_bytes.get() > MAX_FRAME_BYTES
+            || self.recovery_max_events.get() > 65_536
             || self.recovery_max_bytes.get() > MAX_FRAME_BYTES
         {
             return Err(io::Error::new(

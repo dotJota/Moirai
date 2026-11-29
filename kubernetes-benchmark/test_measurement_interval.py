@@ -7,8 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from benchmark_results import NS, Run, achieved_latencies_ms, achieved_throughput, summary
-from benchmark_plots import PlotOptions, comparison_plots
+from benchmark_results import NS, Run, achieved_latencies_ms, achieved_throughput, percentiles, summary
+from benchmark_plots import PlotOptions, comparison_plots, timelines
 from benchmark_viewer import page
 
 
@@ -91,6 +91,39 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(figures[3].axes[0].lines[0].get_ydata()[0], 15)
         self.assertEqual(summary(r)['network'], summary(r, 1, 3)['network'])
         self.assertEqual(summary(r)['cpu'], summary(r, 1, 3)['cpu'])
+
+    def test_queue_totals_precede_aggregation_and_preserve_completion_window(self):
+        old = run()
+        old.name = "legacy"
+        current = run()
+        for row in current.samples[0]:
+            row["queue_wait_ns_by_seq"] = {str(seq): 0 for _, _, seq in row["commit_latency_samples"]}
+        current.samples[0][1]["queue_wait_ns_by_seq"]["0"] = 10_000_000
+        self.assertEqual(achieved_latencies_ms(current, False, 1, 3, mode="queue_commit"), [20, 20])
+        self.assertEqual(achieved_latencies_ms(current, False, 2, 3, mode="queue_commit"), [20])
+        self.assertEqual(achieved_latencies_ms(old, mode="queue_commit"), [])
+        self.assertNotEqual(percentiles([10, 20])[95] + percentiles([10, 0])[95], 20)
+        commit = PlotOptions(measurement_start=1, measurement_end=3)
+        total = PlotOptions(measurement_start=1, measurement_end=3, latency_mode="queue_commit")
+        baseline = comparison_plots([old, current], "total", True, commit)
+        changed = comparison_plots([old, current], "total", True, total)
+        for graph in changed[2:]:
+            self.assertEqual(graph.benchmark_data["unavailable_queue_wait_runs"], ["legacy"])
+            self.assertEqual(graph.benchmark_data["latency_mode"], "queue_commit")
+            self.assertEqual(graph.benchmark_data["series"][0]["points"][0], {"x": 10, "y": 20})
+            self.assertIn("queue + commit", graph.axes[0].get_ylabel().lower())
+        self.assertEqual(baseline[2].benchmark_data["series"][0]["points"][0], {"x": 10, "y": 15})
+        self.assertEqual(timelines([old, current], False, commit)[1].benchmark_data,
+                         timelines([old, current], False, total)[1].benchmark_data)
+
+    @patch("benchmark_viewer.figure_html", return_value="<graph>")
+    def test_viewer_passes_latency_mode_and_names_unavailable_runs(self, _):
+        with patch("benchmark_viewer.load_runs", return_value=([run()], [])), \
+             patch("benchmark_viewer.comparison_plots", wraps=comparison_plots) as plots:
+            html = page(Path("."), {"latency_mode": ["queue_commit"]}, True)
+            self.assertIn('name="latency_mode"', html)
+            self.assertIn("Queue waiting unavailable for these runs: example", html)
+            self.assertEqual(plots.call_args.args[-1].latency_mode, "queue_commit")
 
     @patch('benchmark_viewer.figure_html', return_value='<graph>')
     def test_controls_inventory_and_invalid_selection(self, _):

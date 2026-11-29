@@ -8,7 +8,8 @@ from statistics import mean
 
 from matplotlib.figure import Figure
 
-from benchmark_results import MIB, NS, achieved_latencies_ms, percentiles, summary
+from benchmark_results import (LATENCY_LABELS, MIB, NS, achieved_latencies_ms,
+                               latency_observations, percentiles, summary)
 
 
 TITLES = {
@@ -49,6 +50,7 @@ class PlotOptions:
     measurement_start: float | None = None
     measurement_end: float | None = None
     include_uncommitted: bool = False
+    latency_mode: str = "commit"
     titles: dict = field(default_factory=dict)
     colors: dict = field(default_factory=dict)
     labels: dict = field(default_factory=dict)
@@ -65,9 +67,14 @@ class PlotOptions:
 def chart(options, key, xlabel, ylabel):
     figure = Figure(figsize=(8, 4), layout="constrained")
     axis = figure.subplots()
-    axis.set(title=options.titles.get(key, TITLES[key]), xlabel=xlabel, ylabel=ylabel)
+    title = TITLES[key]
+    if key in ("latency", "sweep", "sweep_mean") and options.latency_mode == "queue_commit":
+        title = title.lower().replace("commit latency", "queue + commit latency").capitalize()
+    axis.set(title=options.titles.get(key, title), xlabel=xlabel, ylabel=ylabel)
     axis.grid(alpha=0.2)
     figure.benchmark_data = {"schema_version": 1, "graph": key, "series": [], "annotations": []}
+    if key in ("latency", "sweep", "sweep_mean"):
+        figure.benchmark_data["latency_mode"] = options.latency_mode
     if key in ("sweep", "sweep_mean"):
         figure.benchmark_data["measurement_interval"] = {
             "start_s": options.measurement_start, "end_s": options.measurement_end,
@@ -93,6 +100,20 @@ def legend(axis):
         axis.legend(fontsize="small")
 
 
+def note_unavailable(figure, runs, options):
+    if options.latency_mode == "queue_commit":
+        missing = sorted(run.name for run in runs if not run.has_queue_waits)
+        figure.benchmark_data["unavailable_queue_wait_runs"] = missing
+        if missing:
+            figure.supxlabel(f"Queue waiting unavailable for {len(missing)} run(s)", fontsize="small")
+
+
+def latency_label(options):
+    if options.include_uncommitted and options.latency_mode == "commit":
+        return "Latency lower bound"
+    return LATENCY_LABELS[options.latency_mode]
+
+
 def comparison_plots(runs, basis, sweep, options):
     if not runs:
         return []
@@ -112,7 +133,7 @@ def comparison_plots(runs, basis, sweep, options):
     positions = {value: index for index, value in enumerate(axis_values)}
     width = 0.8 / len(grouped)
     if sweep:
-        ylabel = "Latency lower bound (ms)" if options.include_uncommitted else "Commit latency (ms)"
+        ylabel = f"{latency_label(options)} (ms)"
         latency, latency_ax = chart(options, "sweep", "Achieved committed updates/s", ylabel)
     protocol_indices = {name: index for index, name in
                         enumerate(sorted({protocol for protocol, _ in grouped}))}
@@ -137,21 +158,30 @@ def comparison_plots(runs, basis, sweep, options):
         if sweep:
             rate_cuts = {}
             for x in xs:
-                available = [(summaries[run.name]["throughput"], cuts) for run in points[x]
-                             if isfinite(summaries[run.name]["throughput"])
-                             and (cuts := percentiles(achieved_latencies_ms(
-                                 run, options.include_uncommitted, options.measurement_start, options.measurement_end)))]
-                if available:
-                    rate_cuts[x] = available
+                rates, cuts = [], []
+                for run in points[x]:
+                    rate = summaries[run.name]["throughput"]
+                    args = (run, options.include_uncommitted, options.measurement_start, options.measurement_end)
+                    if not isfinite(rate):
+                        continue
+                    commit = achieved_latencies_ms(*args)
+                    if commit:
+                        rates.append(rate)
+                    delays = commit if options.latency_mode == "commit" else achieved_latencies_ms(
+                        *args, mode=options.latency_mode)
+                    if delays:
+                        cuts.append(percentiles(delays))
+                if cuts:
+                    rate_cuts[x] = mean(rates), cuts
             for p, linestyle in ((50, "-"), (95, "--"), (99, ":")):
                 if rate_cuts:
-                    achieved = [mean(rate for rate, _ in data) for data in rate_cuts.values()]
-                    values = [mean(cuts[p] for _, cuts in data) for data in rate_cuts.values()]
+                    achieved = [rate for rate, _ in rate_cuts.values()]
+                    values = [mean(cut[p] for cut in cuts) for _, cuts in rate_cuts.values()]
                     latency_ax.plot(achieved, values, linestyle, marker=marker, color=color,
                                     label=f"{label} p{p}")
                     record_series(latency_ax, achieved, values, protocol=protocol,
                                   label=f"{label} p{p}", image=image, percentile=p,
-                                  include_uncommitted=options.include_uncommitted)
+                                  include_uncommitted=options.include_uncommitted and options.latency_mode == "commit")
     legend(net_ax)
     legend(cpu_ax)
     figures = [network, cpu]
@@ -160,6 +190,7 @@ def comparison_plots(runs, basis, sweep, options):
         if not latency_ax.lines:
             latency_ax.text(0.5, 0.5, "No latency observations", transform=latency_ax.transAxes,
                             ha="center")
+        note_unavailable(latency, runs, options)
         figures.append(latency)
         figures.append(mean_commit_latency_plot(runs, basis, options))
     return figures
@@ -172,7 +203,7 @@ def mean_commit_latency_plot(runs, basis, options):
     other plots. Throughput is averaged across runs contributing commit samples.
     """
     figure, axis = chart(options, "sweep_mean", "Achieved committed updates/s",
-                         "Mean commit latency (ms; all committed operations)")
+                         f"Mean {LATENCY_LABELS[options.latency_mode].lower()} (ms; all committed operations)")
     grouped = defaultdict(lambda: defaultdict(list))
     for run in runs:
         grouped[run.config["protocol"]][run.load(basis)].append(run)
@@ -182,11 +213,13 @@ def mean_commit_latency_plot(runs, basis, options):
         for load, matching in sorted(grouped[protocol].items()):
             rates, delays = [], []
             for run in matching:
-                samples = achieved_latencies_ms(run, False, options.measurement_start, options.measurement_end)
+                args = (run, False, options.measurement_start, options.measurement_end)
+                commit = achieved_latencies_ms(*args)
                 rate = summary(run, options.measurement_start, options.measurement_end)["throughput"]
-                if samples and isfinite(rate):
+                if commit and isfinite(rate):
                     rates.append(rate)
-                    delays.extend(samples)
+                    delays.extend(commit if options.latency_mode == "commit" else
+                                  achieved_latencies_ms(*args, mode=options.latency_mode))
             if delays:
                 points.append((mean(rates), mean(delays)))
         if points:
@@ -201,6 +234,7 @@ def mean_commit_latency_plot(runs, basis, options):
     if not axis.lines:
         axis.text(0.5, 0.5, "No committed latency observations",
                   transform=axis.transAxes, ha="center")
+    note_unavailable(figure, runs, options)
     return figure
 
 
@@ -214,7 +248,7 @@ def interpolate(xs, ys, x):
     return ys[index] + (x - xs[index]) / span * (ys[index + 1] - ys[index])
 
 
-def replica_timeline(samples, pending, times, options):
+def replica_timeline(samples, pending, times, options, latency_available=True):
     elapsed = [row["elapsed_ns"] / NS for row in samples]
     if elapsed[0] > 0:
         counter_times = [0.0, *elapsed]
@@ -225,12 +259,14 @@ def replica_timeline(samples, pending, times, options):
     commits = prefix + [row["committed_updates"] for row in samples]
     cpu = prefix + [row["resources"]["cpu_time_us"] / 1_000_000 for row in samples]
     memory = [row["log_memory_bytes"] / MIB for row in samples]
-    observations = [(stamp / NS, delay / 1_000_000) for row in samples
-                    for stamp, delay, _ in row["commit_latency_samples"]]
+    observations = [(stamp / NS, delay / 1_000_000)
+                    for stamp, delay in latency_observations(samples, options.latency_mode)
+                    if latency_available]
     failed = []
     if options.include_uncommitted and pending is not None:
         seal, updates = pending
-        observations.extend((seal / NS, (seal - started) / 1_000_000) for started, _ in updates)
+        if options.latency_mode == "commit":
+            observations.extend((seal / NS, (seal - started) / 1_000_000) for started, _ in updates)
         failed = sorted(started / NS for started, _ in updates)
     observations.sort()
     stamps = [stamp for stamp, _ in observations]
@@ -259,7 +295,7 @@ def mean_curves(curves):
 
 def timelines(runs, individual, options):
     metrics = {
-        "latency": "p95 latency lower bound (ms)" if options.include_uncommitted else "p95 commit latency (ms)",
+        "latency": f"p95 {latency_label(options).lower()} (ms)",
         "throughput": "Updates/s" if options.include_uncommitted else "Observed committed updates/s",
         "memory": "Log memory (MiB)",
         "cpu_time": "CPU seconds per wall second",
@@ -278,7 +314,8 @@ def timelines(runs, individual, options):
     grouped = defaultdict(list)
     for run in runs:
         replicas = {
-            replica: replica_timeline(rows, run.uncommitted.get(replica), times, options)
+            replica: replica_timeline(rows, run.uncommitted.get(replica), times, options,
+                                     options.latency_mode == "commit" or run.has_queue_waits)
             for replica, rows in run.samples.items() if rows
         }
         if individual:
@@ -292,13 +329,16 @@ def timelines(runs, individual, options):
         label = options.label(key, key)
         color = options.color(key, index)
         for metric, (_, axis) in charts.items():
+            if metric == "latency" and options.latency_mode == "queue_commit" and not any(map(isfinite, curves[metric])):
+                continue
             axis.plot(times, curves[metric], color=color, label=label,
                       marker=("." if metric == "latency" else None) if individual else protocol_pattern(key, index)[0],
                       markevery=1 if individual else max(1, len(times) // 20))
             record_series(axis, times, curves[metric],
                           protocol=runs[0].config["protocol"] if individual else key,
                           label=label, replica=key.removeprefix("Replica ") if individual else None,
-                          metric=metric, include_uncommitted=options.include_uncommitted)
+                          metric=metric, include_uncommitted=options.include_uncommitted and
+                          (metric != "latency" or options.latency_mode == "commit"))
         if any(value > 0 for value in curves["uncommitted"]):
             charts["throughput"][1].plot(times, curves["uncommitted"], color=color,
                                         linestyle="--", label=f"{label} pending at seal (local)",
@@ -321,4 +361,5 @@ def timelines(runs, individual, options):
         elif observed_end > options.start:
             axis.set_xlim(options.start, observed_end)
         legend(axis)
+    note_unavailable(charts["latency"][0], runs, options)
     return [figure for figure, _ in charts.values()]

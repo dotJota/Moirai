@@ -360,7 +360,7 @@ where
             .filter(|peer| self.transport.blocks_admission(peer.replica_id))
             .take(threshold)
             .count();
-        let paused = blocked >= threshold;
+        let paused = self.transport.ingress_blocks_admission() || blocked >= threshold;
         self.admission_pauses += u64::from(paused && !self.admission_paused);
         self.admission_paused = paused;
         !paused
@@ -400,12 +400,9 @@ where
             .codec
             .encode_event(message.event())
             .map_err(|error| (true, error))?;
-        for peer in &self.config.peers {
-            // Send failures leave the event in TCSB history for later pulls.
-            let _ = self
-                .transport
-                .send_broadcast(peer.replica_id, bytes.clone());
-        }
+        // Rejected pushes remain in TCSB history for later pulls.
+        self.transport
+            .broadcast_to(bytes, self.config.peers.iter().map(|peer| peer.replica_id));
         Ok(message.event().id().clone())
     }
 

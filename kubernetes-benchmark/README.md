@@ -81,6 +81,14 @@ the current controls in the export.
   of startup and any queue backlog. Time graphs use commit-count deltas over
   actual sample intervals on each replica. A count is an update covered by the
   frontier, even if the set already had the requested value or did not have it.
+- **Latency mode** defaults to **Commit latency** (dequeue to commitment
+  observation). **Queue + commit latency** covers successful benchmark workload
+  enqueue to commitment observation. The viewer sums each update's two durations
+  before calculating percentiles or means. Completion windows still use commit
+  time, and throughput still uses the existing counters. Runs without queue
+  waits are named and excluded from total-latency observations. Their throughput
+  and resource data remain available. Pending-at-seal latency lower bounds are
+  available in commit-only mode.
 - **Commit latency** uses origin-replica timings through the seal horizon,
   including updates committed during the grace period. The throughput-versus-
   latency graph pairs the active-window throughput with these completed

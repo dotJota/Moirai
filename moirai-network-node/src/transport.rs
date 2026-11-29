@@ -8,17 +8,29 @@ pub struct Packet {
 
 /// Implement this interface to add another transport. No Moirai types cross it.
 ///
-/// `poll` must do bounded work, preserving partial reads/writes between calls
-/// and servicing any pending broadcasts.
+/// `poll` must do bounded work, preserving partial reads/writes between calls.
 /// `send` queues a complete payload or returns an error without queuing it.
 /// Disconnections and full queues can discard messages; periodic pulls repair gaps.
 pub trait Transport {
     fn poll(&mut self) -> io::Result<Vec<Packet>>;
     fn send(&mut self, peer: u16, bytes: Arc<[u8]>) -> io::Result<()>;
 
-    /// Submit an ordinary broadcast. TCP may retain it in the owner's pending queue.
+    /// Submit an ordinary broadcast. Adapters may buffer a bounded amount of work.
     fn send_broadcast(&mut self, peer: u16, bytes: Arc<[u8]>) -> io::Result<()> {
         self.send(peer, bytes)
+    }
+
+    fn broadcast_to(&mut self, bytes: Arc<[u8]>, peers: impl Iterator<Item = u16>)
+    where
+        Self: Sized,
+    {
+        for peer in peers {
+            let _ = self.send_broadcast(peer, bytes.clone());
+        }
+    }
+
+    fn ingress_blocks_admission(&self) -> bool {
+        false
     }
 
     /// Recovery traffic uses a separate queue when supported by the adapter.
@@ -27,7 +39,7 @@ pub trait Transport {
         self.send(peer, bytes)
     }
 
-    /// Whether the peer lacks a usable writer or has pending broadcasts.
+    /// Whether the peer lacks a usable writer or has crossed its congestion watermark.
     fn blocks_admission(&self, _peer: u16) -> bool {
         false
     }

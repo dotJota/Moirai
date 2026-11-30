@@ -171,7 +171,9 @@ impl VoteLog {
         assert_eq!(self.last_committed, old.last_committed);
         assert_eq!(self.partial_leaders.len(), old.partial_leaders.len());
         assert_eq!(self.candidate_keys.len(), old.partial_leaders.len());
-        let mut waiting = vec![BTreeSet::new(); self.waiting.len()];
+        let mut waiting:
+            Vec<BTreeMap<ReplicaIdx, BTreeMap<usize, VoteOrder>>> =
+            vec![BTreeMap::new(); self.waiting.len()];
         for (vertex, state) in &old.partial_leaders {
             let key = self.candidate_keys[vertex.vote_origin()];
             let candidate = &self.partial_leaders[&key];
@@ -196,7 +198,10 @@ impl VoteLog {
             );
             for (origin, &confirmed) in state {
                 if !confirmed {
-                    waiting[origin.0].insert(key);
+                    waiting[origin.0]
+                        .entry(vertex.origin_idx())
+                        .or_default()
+                        .insert(vertex.origin_seq(), key);
                 }
             }
         }

@@ -42,8 +42,9 @@ pub struct VoteLog {
     latest_vote_counts: Vec<usize>,
     partial_leaders: BTreeMap<VoteOrder, Candidate>,
     candidate_keys: BTreeMap<VoteOrigin, VoteOrder>,
-    /// Per origin, the ordered keys with pending support from that origin.
-    waiting: Vec<BTreeSet<VoteOrder>>,
+    /// Per arriving origin, pending candidates grouped by candidate issuer,
+    /// then ordered by that issuer's sequence.
+    waiting: Vec<BTreeMap<ReplicaIdx, BTreeMap<usize, VoteOrder>>>,
     pub(super) last_committed: Option<VersionedVote>,
     has_new_leader: bool,
 }
@@ -59,7 +60,7 @@ impl VoteLog {
             quorum: member_count / 2 + 1,
             latest_votes: vec![None; member_count],
             latest_vote_counts: vec![0; member_count],
-            waiting: vec![BTreeSet::new(); member_count],
+            waiting: vec![BTreeMap::new(); member_count],
             ..Self::default()
         }
     }
@@ -113,8 +114,14 @@ impl VoteLog {
         if vertex.is_partial() && self.after_committed(&vertex) {
             let support = self.get_partial_state(&vertex);
             let key = vertex.order_key();
+            let candidate_origin = vertex.origin_idx();
+            let candidate_seq = vertex.origin_seq();
+
             for origin in support.keys() {
-                self.waiting[origin.0].insert(key);
+                self.waiting[origin.0]
+                    .entry(candidate_origin)
+                    .or_default()
+                    .insert(candidate_seq, key);
             }
             self.candidate_keys
                 .insert(vertex.vote_origin().clone(), key);
@@ -180,29 +187,60 @@ impl VoteLog {
 
     fn update_partial_states(&mut self, vertex: &VersionedVote) {
         let origin = vertex.origin_idx();
-        self.waiting[origin.0].retain(|key| {
+        let vote = vertex.vote();
+        let seen_seq = vertex.version().seq_by_idx(vote);
+
+        // Take ownership of the groups to update candidate metadata without
+        // holding a borrow of the waiting index.
+        let mut groups = std::mem::take(&mut self.waiting[origin.0]);
+
+        // This group still agrees with the arriving vote.
+        let mut matching = groups.remove(&vote).unwrap_or_default();
+
+        // Every other issuer loses this origin's pending support,
+        // regardless of whether the arriving vertex sees the candidate.
+        for (_, candidates) in groups {
+            for (_, key) in candidates {
+                #[cfg(test)]
+                reference::count_work(|work| work.updates += 1);
+                let candidate = self
+                    .partial_leaders
+                    .get_mut(&key)
+                    .expect("Missing waiting candidate");
+
+                let previous = candidate.support.remove(&origin);
+                debug_assert_eq!(previous, Some(false));
+            }
+        }
+
+        // Matching candidates seen by the arriving vertex gain confirmed
+        // support. Unseen candidates remain pending without a metadata lookup.
+        while matching
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq <= seen_seq)
+        {
+            let (_, key) = matching
+                .pop_first()
+                .expect("Checked nonempty waiting group");
+
             #[cfg(test)]
             reference::count_work(|work| work.updates += 1);
-            let Candidate {
-                vertex: candidate,
-                support: state,
-                confirmed,
-            } = self
+
+            let candidate = self
                 .partial_leaders
-                .get_mut(key)
+                .get_mut(&key)
                 .expect("Missing waiting candidate");
-            if vertex.vote() != candidate.origin_idx() {
-                state.remove(&origin);
-                return false;
-            }
-            if vertex.version().seq_by_idx(candidate.origin_idx()) >= candidate.origin_seq() {
-                state.insert(origin, true);
-                *confirmed += 1;
-                self.has_new_leader |= *confirmed == self.quorum;
-                return false;
-            }
-            true
-        });
+
+            let previous = candidate.support.insert(origin, true);
+            debug_assert_eq!(previous, Some(false));
+
+            candidate.confirmed += 1;
+            self.has_new_leader |= candidate.confirmed == self.quorum;
+        }
+
+        if !matching.is_empty() {
+            self.waiting[origin.0].insert(vote, matching);
+        }
     }
 
     pub fn set_committed(&mut self, version: &Version) {
@@ -359,8 +397,25 @@ impl VoteLog {
 
                 // Only pending support has an entry in the waiting index.
                 for (support_origin, confirmed) in candidate.support {
-                    if !confirmed {
-                        self.waiting[support_origin.0].remove(&key);
+                    if confirmed {
+                        continue;
+                    }
+
+                    let groups = &mut self.waiting[support_origin.0];
+
+                    let group_is_empty = {
+                        let pending = groups
+                            .get_mut(&id.id())
+                            .expect("Missing waiting issuer group");
+
+                        let removed = pending.remove(&id.seq());
+                        debug_assert_eq!(removed, Some(key));
+
+                        pending.is_empty()
+                    };
+
+                    if group_is_empty {
+                        groups.remove(&id.id());
                     }
                 }
             }

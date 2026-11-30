@@ -91,7 +91,15 @@ fn sticky_readiness_collects_shared_chains_in_both_causal_orders() {
             assert!(old.ready_to_commit(3).is_empty());
         }
         // C3 disqualifies the still-open C support for A5, which C2 did not see.
-        assert!(!log.waiting[2].contains(&history[6].order_key()));
+        let candidate = &history[6];
+
+        assert!(
+            !log.waiting[2]
+                .get(&candidate.origin_idx())
+                .is_some_and(|pending| {
+                    pending.contains_key(&candidate.origin_seq())
+                })
+        );
     }
 }
 
@@ -226,7 +234,7 @@ fn operation_counts_for_retained_candidates() {
         let awaited = event(&clock, 1, [0, retained + 2, 0], 0, false, None);
         let dense_scan = measure_work(|| old.insert(awaited.clone())).updates;
         let dense_index = measure_work(|| log.insert(awaited)).updates;
-        assert_eq!((dense_scan, dense_index), (retained + 1, retained + 1));
+        assert_eq!((dense_scan, dense_index), (retained + 1, 0));
         log.assert_matches(&old);
         eprintln!(
             "{retained} candidates: scanning {scanned:?}, indexed {indexed:?}; suffix votes {suffix_scan}, run checks {suffix_checks}; all waiting {dense_scan} -> {dense_index} visits"

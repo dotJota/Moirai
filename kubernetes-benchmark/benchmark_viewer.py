@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from benchmark_plots import PlotOptions, TITLES, comparison_plots, timelines
+from benchmark_plots import ACHIEVED_GRAPHS, PlotOptions, TITLES, comparison_plots, timelines
 from benchmark_results import LATENCY_LABELS, load_runs, measurement_interval, summary
 
 
@@ -88,6 +88,8 @@ def page(root, query, sweep, interactive=True):
     controls = []
     figures = []
     inventory = []
+    excluded = set(query.get("excluded_run", []))
+    excluded.update(set(query.get("listed_run", [])) - set(query.get("included_run", [])))
     detail = "<p>No completed benchmark runs found.</p>"
     if runs:
         conditions = sorted({run.conditions for run in runs}, key=preset_order)
@@ -112,16 +114,18 @@ def page(root, query, sweep, interactive=True):
         if sweep:
             label = "Replica count"
             fixed = selectable("fixed", label, sorted({run.replicas for run in group}))
-            matching = [run for run in group if run.replicas == fixed]
+            candidates = [run for run in group if run.replicas == fixed]
+            matching = [run for run in candidates if run.name not in excluded]
             rate = selectable("timeline_rate", "Timeline offered operations/s",
-                              sorted({run.load(basis) for run in matching}))
+                              sorted({run.load(basis) for run in (matching or candidates)}))
             count = fixed
         else:
             label = "Offered operations/s"
             fixed = selectable("fixed", label, sorted({run.load(basis) for run in group}))
-            matching = [run for run in group if run.load(basis) == fixed]
+            candidates = [run for run in group if run.load(basis) == fixed]
+            matching = [run for run in candidates if run.name not in excluded]
             count = selectable("timeline_replicas", "Timeline replica count",
-                               sorted({run.replicas for run in matching}))
+                               sorted({run.replicas for run in (matching or candidates)}))
             rate = fixed
 
         compatible = [run for run in matching if run.replicas == count and run.load(basis) == rate]
@@ -162,7 +166,7 @@ def page(root, query, sweep, interactive=True):
                               "number", 'min="0" step="any"'),
             ))
             if raw_start or raw_end:
-                notes.append("Achieved throughput and both latency comparison graphs use the selected interval. "
+                notes.append("All comparisons against achieved throughput use the selected interval for throughput and latency. "
                              "Throughput uses interpolated commit-counter deltas; latencies are selected by commit time in (start, end]. "
                              "A blank end uses each run's reference-replica drain time. Timelines retain their own controls.")
                 for run in matching:
@@ -197,14 +201,15 @@ def page(root, query, sweep, interactive=True):
                 notes.append("Pending updates contribute latency lower bounds. Their local dequeue rate is drawn separately from commit throughput.")
         settings_controls = []
         for key, fallback in TITLES.items():
-            if key in ("sweep", "sweep_mean") and not sweep:
+            if key in ACHIEVED_GRAPHS and not sweep:
                 continue
             name = f"title_{key}"
             value = get(name, "")[:160].strip()
             if value:
                 options.titles[key] = value
             settings_controls.append(input_control(name, f"{fallback} title", value))
-            if key in ("latency", "throughput", "memory", "cpu_time"):
+            if key in ("latency", "throughput", "memory", "cpu_time", "sweep", "sweep_mean",
+                       "cpu", "cpu_achieved"):
                 lower = number(get(f"ymin_{key}", ""), None, float("-inf"))
                 upper = number(get(f"ymax_{key}", ""), None, float("-inf"))
                 if lower is not None and upper is not None and lower >= upper:
@@ -215,7 +220,7 @@ def page(root, query, sweep, interactive=True):
                     settings_controls.append(input_control(
                         f"{prefix}_{key}", f"{fallback} y-axis {caption}",
                         "" if bound is None else bound, "number", 'step="any"'))
-        named_protocols = sorted({run.config["protocol"] for run in matching})
+        named_protocols = sorted({run.config["protocol"] for run in candidates})
         named_series = named_protocols.copy()
         if individual:
             named_series.extend(f"Replica {key}" for key in sorted(individual.samples))
@@ -239,32 +244,48 @@ def page(root, query, sweep, interactive=True):
                         + "".join(settings_controls) + "</div></details>")
 
         figures.extend(comparison_plots(matching, basis, sweep, options))
-        figures.extend(timelines([individual] if individual else compatible, bool(individual), options))
-        for run in matching:
+        if compatible:
+            figures.extend(timelines([individual] if individual else compatible, bool(individual), options))
+        for name in sorted(excluded - {run.name for run in candidates}):
+            controls.append(f'<input type="hidden" name="excluded_run" value="{escape(name)}">')
+        for run in candidates:
             last_samples = [rows[-1] for rows in run.samples.values() if rows and rows[-1]["final"]]
             eligible = sum(row["processed_updates"] for row in last_samples)
             measured = sum(row["committed_local_updates"] for row in last_samples)
             dropped = sum(done["queue_full"] + done["missed_slots"] for done in run.workload_done.values())
             achieved = summary(run, options.measurement_start, options.measurement_end)["throughput"]
             achieved_text = f"{achieved:.2f}" if isfinite(achieved) else "Unavailable"
+            name = escape(run.name)
+            included = run.name not in excluded
+            checked = " checked" if included else ""
+            selection = (
+                f'<td><input type="hidden" name="listed_run" value="{name}" form="plot-settings">'
+                f'<input type="checkbox" name="included_run" value="{name}" form="plot-settings" '
+                f'aria-label="Include {name}"{checked}></td>'
+                if interactive else f"<td>{'Yes' if included else 'No'}</td>"
+            )
             inventory.append(
-                f"<tr><td>{escape(run.name)}</td><td>{escape(run.config['protocol'])}</td>"
+                f"<tr>{selection}<td>{name}</td><td>{escape(run.config['protocol'])}</td>"
                 f"<td>{run.replicas}</td><td>{run.load(basis)}</td>"
                 f"<td>{achieved_text}</td><td>{measured}/{eligible}</td><td>{dropped}</td></tr>"
             )
         timeline_name = escape(individual.name) if individual else f"Protocol averages across {len(compatible)} runs"
         detail = (f"<p>{escape(describe_conditions(preset))} · {escape(label)} {fixed}</p>"
                   f"<p>Timelines · {timeline_name} · {count} replicas · {rate} offered ops/s</p>")
+        if not matching:
+            detail += "<p>No runs included for this selection.</p>"
 
-    form = ('<form action="/" method="get">' + "".join(controls)
+    form = ('<form id="plot-settings" action="/" method="get">' + "".join(controls)
             + '<button>Update plots and reload runs</button></form>') if interactive else ""
     table = ""
     if inventory:
-        table = ("<h2>Runs</h2><table><tr><th>Run</th><th>Protocol</th><th>Replicas</th>"
+        table = ("<h2>Runs</h2><table><tr><th>Include</th><th>Run</th><th>Protocol</th><th>Replicas</th>"
                  "<th>Offered ops/s</th><th>Achieved updates/s</th>"
                  "<th>Local commits / processed updates, sealed replicas</th>"
                  "<th>Dropped workload slots, drained replicas</th></tr>"
                  + "".join(inventory) + "</table>")
+        if interactive:
+            table += '<p><button form="plot-settings">Update plots and reload runs</button></p>'
     notes_html = "".join(f"<li>{escape(note)}</li>" for note in notes)
     plots = "".join(figure_html(figure) for figure in figures)
     return f"""<!doctype html>

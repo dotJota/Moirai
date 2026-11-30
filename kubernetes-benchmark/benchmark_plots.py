@@ -17,11 +17,15 @@ TITLES = {
     "cpu": "CPU time per replica",
     "sweep": "Commit throughput versus commit latency",
     "sweep_mean": "Commit throughput versus mean commit latency",
+    "network_achieved": "Network usage per replica versus achieved throughput",
+    "cpu_achieved": "CPU time per replica versus achieved throughput",
     "latency": "Commit latency over time",
     "throughput": "Commit throughput over time",
     "memory": "Log memory over time",
     "cpu_time": "CPU usage over time",
 }
+
+ACHIEVED_GRAPHS = ("sweep", "sweep_mean", "network_achieved", "cpu_achieved")
 
 PALETTE = ("#1f77b4", "#d95f02", "#2ca02c", "#9467bd", "#8c564b", "#e377c2",
            "#7f7f7f", "#bcbd22", "#17becf", "#d62728")
@@ -75,14 +79,15 @@ def chart(options, key, xlabel, ylabel):
     figure.benchmark_data = {"schema_version": 1, "graph": key, "series": [], "annotations": []}
     if key in ("latency", "sweep", "sweep_mean"):
         figure.benchmark_data["latency_mode"] = options.latency_mode
-    if key in ("sweep", "sweep_mean"):
+    if key in ACHIEVED_GRAPHS:
         figure.benchmark_data["measurement_interval"] = {
             "start_s": options.measurement_start, "end_s": options.measurement_end,
-            "latency_selection": "commit time in (start, end]",
             "throughput_method": "interpolated cumulative counter delta / interval seconds",
             "enabled": options.measurement_start is not None or options.measurement_end is not None,
             "blank_end": "reference replica drain time",
         }
+        if key in ("sweep", "sweep_mean"):
+            figure.benchmark_data["measurement_interval"]["latency_selection"] = "commit time in (start, end]"
     return figure, axis
 
 
@@ -121,78 +126,117 @@ def comparison_plots(runs, basis, sweep, options):
         xlabel = "Offered operations/s" if basis == "total" else "Offered operations/s per replica"
     else:
         xlabel = "Configured replica count"
-    network, net_ax = chart(options, "network", xlabel, "Mean RX + TX (MiB)")
-    cpu, cpu_ax = chart(options, "cpu", xlabel, "Mean CPU time (s)")
     grouped = defaultdict(lambda: defaultdict(list))
     summaries = {}
     for run in runs:
         x = run.load(basis) if sweep else run.replicas
         grouped[run.implementation][x].append(run)
         summaries[run.name] = summary(run, options.measurement_start, options.measurement_end)
-    axis_values = sorted({x for points in grouped.values() for x in points})
-    positions = {value: index for index, value in enumerate(axis_values)}
-    width = 0.8 / len(grouped)
-    if sweep:
-        ylabel = f"{latency_label(options)} (ms)"
-        latency, latency_ax = chart(options, "sweep", "Achieved committed updates/s", ylabel)
-    protocol_indices = {name: index for index, name in
-                        enumerate(sorted({protocol for protocol, _ in grouped}))}
-    for index, ((protocol, image), points) in enumerate(sorted(grouped.items(), key=lambda item: (options.order.get(item[0][0], 0), item[0]))):
+    offered_resources = {
+        implementation: {x: [summaries[run.name] for run in matching] for x, matching in points.items()}
+        for implementation, points in grouped.items()
+    }
+    series = comparison_series(grouped, options)
+    figures = resource_plots(offered_resources, series, options, xlabel)
+    if not sweep:
+        return figures
+
+    achieved_xlabel = "Achieved committed updates/s"
+    latency, latency_ax = chart(options, "sweep", achieved_xlabel, f"{latency_label(options)} (ms)")
+    for (protocol, image), label, color, marker, _ in series:
+        points = grouped[protocol, image]
         xs = sorted(points)
+        rate_cuts = {}
+        for x in xs:
+            rates, cuts = [], []
+            for run in points[x]:
+                rate = summaries[run.name]["throughput"]
+                args = (run, options.include_uncommitted, options.measurement_start, options.measurement_end)
+                if not isfinite(rate):
+                    continue
+                commit = achieved_latencies_ms(*args)
+                if commit:
+                    rates.append(rate)
+                delays = commit if options.latency_mode == "commit" else achieved_latencies_ms(
+                    *args, mode=options.latency_mode)
+                if delays:
+                    cuts.append(percentiles(delays))
+            if cuts:
+                rate_cuts[x] = mean(rates), cuts
+        for p, linestyle in ((50, "-"), (95, "--"), (99, ":")):
+            if rate_cuts:
+                achieved = [rate for rate, _ in rate_cuts.values()]
+                values = [mean(cut[p] for cut in cuts) for _, cuts in rate_cuts.values()]
+                latency_ax.plot(achieved, values, linestyle, marker=marker, color=color,
+                                label=f"{label} p{p}")
+                record_series(latency_ax, achieved, values, protocol=protocol,
+                              label=f"{label} p{p}", image=image, percentile=p,
+                              include_uncommitted=options.include_uncommitted and options.latency_mode == "commit")
+    if "sweep" in options.ylimits:
+        latency_ax.set_ylim(*options.ylimits["sweep"])
+    legend(latency_ax)
+    if not latency_ax.lines:
+        latency_ax.text(0.5, 0.5, "No latency observations", transform=latency_ax.transAxes,
+                        ha="center")
+    note_unavailable(latency, runs, options)
+    figures.extend((latency, mean_commit_latency_plot(runs, basis, options)))
+
+    achieved_resources = defaultdict(lambda: defaultdict(list))
+    for implementation, points in offered_resources.items():
+        for samples in points.values():
+            available = [sample for sample in samples if isfinite(sample["throughput"])]
+            if available:
+                rate = mean(sample["throughput"] for sample in available)
+                achieved_resources[implementation][rate].extend(available)
+    figures.extend(resource_plots(achieved_resources, series, options, achieved_xlabel, suffix="_achieved"))
+    return figures
+
+
+def comparison_series(grouped, options):
+    protocols = sorted({protocol for protocol, _ in grouped})
+    ordered = sorted(grouped, key=lambda key: (options.order.get(key[0], 0), key))
+    series = []
+    for protocol, image in ordered:
+        index = protocols.index(protocol)
         label = options.label(protocol, protocol)
         if sum(key[0] == protocol for key in grouped) > 1:
             label = f"{label} / {image}"
-        color = options.color(protocol, protocol_indices[protocol])
-        marker, hatch = protocol_pattern(protocol, protocol_indices[protocol])
-        for metric, axis in (("network", net_ax), ("cpu", cpu_ax)):
-            values = [mean(summaries[run.name][metric] for run in points[x]) for x in xs]
+        color = options.color(protocol, index)
+        marker, hatch = protocol_pattern(protocol, index)
+        series.append(((protocol, image), label, color, marker, hatch))
+    return series
+
+
+def resource_plots(grouped, series, options, xlabel, suffix=""):
+    series = [entry for entry in series if entry[0] in grouped]
+    axis_values = sorted({x for points in grouped.values() for x in points})
+    positions = {value: index for index, value in enumerate(axis_values)}
+    figures = []
+    for metric, ylabel in (("network", "Mean RX + TX (MiB)"), ("cpu", "Mean CPU time (s)")):
+        key = metric + suffix
+        figure, axis = chart(options, key, xlabel, ylabel)
+        for index, ((protocol, image), label, color, marker, hatch) in enumerate(series):
+            points = grouped[protocol, image]
+            xs = sorted(points)
+            values = [mean(sample[metric] for sample in points[x]) for x in xs]
             if options.style == "bar":
+                width = 0.8 / len(series)
                 xs_bar = [positions[x] - 0.4 + (index + 0.5) * width for x in xs]
                 axis.bar(xs_bar, values, width, color=color, label=label,
                          hatch=hatch, edgecolor="black", linewidth=0.6)
-                axis.set_xticks(range(len(axis_values)), axis_values)
             else:
                 axis.plot(xs, values, marker=marker, color=color, label=label)
             record_series(axis, xs, values, protocol=protocol, label=label,
                           kind=options.style, image=image, metric=metric)
-        if sweep:
-            rate_cuts = {}
-            for x in xs:
-                rates, cuts = [], []
-                for run in points[x]:
-                    rate = summaries[run.name]["throughput"]
-                    args = (run, options.include_uncommitted, options.measurement_start, options.measurement_end)
-                    if not isfinite(rate):
-                        continue
-                    commit = achieved_latencies_ms(*args)
-                    if commit:
-                        rates.append(rate)
-                    delays = commit if options.latency_mode == "commit" else achieved_latencies_ms(
-                        *args, mode=options.latency_mode)
-                    if delays:
-                        cuts.append(percentiles(delays))
-                if cuts:
-                    rate_cuts[x] = mean(rates), cuts
-            for p, linestyle in ((50, "-"), (95, "--"), (99, ":")):
-                if rate_cuts:
-                    achieved = [rate for rate, _ in rate_cuts.values()]
-                    values = [mean(cut[p] for cut in cuts) for _, cuts in rate_cuts.values()]
-                    latency_ax.plot(achieved, values, linestyle, marker=marker, color=color,
-                                    label=f"{label} p{p}")
-                    record_series(latency_ax, achieved, values, protocol=protocol,
-                                  label=f"{label} p{p}", image=image, percentile=p,
-                                  include_uncommitted=options.include_uncommitted and options.latency_mode == "commit")
-    legend(net_ax)
-    legend(cpu_ax)
-    figures = [network, cpu]
-    if sweep:
-        legend(latency_ax)
-        if not latency_ax.lines:
-            latency_ax.text(0.5, 0.5, "No latency observations", transform=latency_ax.transAxes,
-                            ha="center")
-        note_unavailable(latency, runs, options)
-        figures.append(latency)
-        figures.append(mean_commit_latency_plot(runs, basis, options))
+        if options.style == "bar" and axis_values:
+            tick_labels = [f"{value:.6g}" for value in axis_values] if suffix else axis_values
+            axis.set_xticks(range(len(axis_values)), tick_labels)
+        if key in options.ylimits:
+            axis.set_ylim(*options.ylimits[key])
+        if not series:
+            axis.text(0.5, 0.5, "No achieved throughput observations", transform=axis.transAxes, ha="center")
+        legend(axis)
+        figures.append(figure)
     return figures
 
 
@@ -234,6 +278,8 @@ def mean_commit_latency_plot(runs, basis, options):
     if not axis.lines:
         axis.text(0.5, 0.5, "No committed latency observations",
                   transform=axis.transAxes, ha="center")
+    if "sweep_mean" in options.ylimits:
+        axis.set_ylim(*options.ylimits["sweep_mean"])
     note_unavailable(figure, runs, options)
     return figure
 

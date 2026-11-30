@@ -65,8 +65,11 @@ the current controls in the export.
 | Viewer | Graphs |
 |---|---|
 | `benchmark_results_viewer.py` | Network MiB and CPU seconds per replica versus replica count at a fixed offered rate. |
-| `benchmark_throughput_viewer.py` | Network MiB and CPU seconds per replica versus offered operations per second at a fixed replica count. Achieved commit throughput versus p50, p95 and p99 latency. |
+| `benchmark_throughput_viewer.py` | Network MiB and CPU seconds per replica versus offered operations/s and versus achieved committed updates/s at a fixed replica count. Achieved commit throughput versus p50, p95, p99 and mean latency. |
 | Both viewers | Commit latency, committed throughput, log memory and windowed CPU usage over time. |
+
+Use the checkboxes in the **Runs** table and select **Update plots and reload
+runs** to choose which runs contribute to the comparisons and timelines.
 
 ## Measurement windows
 

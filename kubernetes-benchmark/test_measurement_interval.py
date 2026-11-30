@@ -107,7 +107,7 @@ class IntervalTests(unittest.TestCase):
         total = PlotOptions(measurement_start=1, measurement_end=3, latency_mode="queue_commit")
         baseline = comparison_plots([old, current], "total", True, commit)
         changed = comparison_plots([old, current], "total", True, total)
-        for graph in changed[2:]:
+        for graph in changed[2:4]:
             self.assertEqual(graph.benchmark_data["unavailable_queue_wait_runs"], ["legacy"])
             self.assertEqual(graph.benchmark_data["latency_mode"], "queue_commit")
             self.assertEqual(graph.benchmark_data["series"][0]["points"][0], {"x": 10, "y": 20})
@@ -131,7 +131,7 @@ class IntervalTests(unittest.TestCase):
             html = page(Path('.'), {'measurement_start': ['1'], 'measurement_end': ['3']}, True)
             self.assertIn('name="measurement_start"', html)
             self.assertIn('<td>10.00</td>', html)
-            self.assertEqual(html.count('<graph>'), 8)
+            self.assertEqual(html.count('<graph>'), 10)
             invalid = page(Path('.'), {'measurement_start': ['4'], 'measurement_end': ['2']}, True)
             self.assertIn('Unavailable', invalid)
             self.assertIn('require start &lt; end', invalid)
@@ -139,6 +139,56 @@ class IntervalTests(unittest.TestCase):
             self.assertIn('Unavailable', invalid)
             other = page(Path('.'), {}, False)
             self.assertNotIn('name="measurement_start"', other)
+
+    def test_achieved_resource_comparisons_and_limits(self):
+        baseline = run()
+        repeat = deepcopy(baseline)
+        repeat.name = "repeat"
+        repeat.samples[0][1]["committed_updates"] = 18
+        repeat.samples[0][2]["resources"]["cpu_time_us"] = 3_000_000
+        options = PlotOptions(style="bar", measurement_start=1, measurement_end=3,
+                              ylimits={"cpu": (0, 4), "sweep": (0, 100)})
+        figures = {figure.benchmark_data["graph"]: figure for figure in
+                   comparison_plots([baseline, repeat], "total", True, options)}
+        self.assertEqual(figures["cpu"].axes[0].get_ylim(), (0, 4))
+        self.assertEqual(figures["sweep"].axes[0].get_ylim(), (0, 100))
+        for metric in ("network", "cpu"):
+            offered = figures[metric].benchmark_data["series"][0]["points"][0]
+            achieved = figures[f"{metric}_achieved"].benchmark_data["series"][0]
+            self.assertEqual(achieved["points"], [{"x": 9, "y": offered["y"]}])
+            self.assertEqual(achieved["kind"], "bar")
+        options.measurement_end = 10
+        empty = comparison_plots([baseline], "total", True, options)
+        self.assertTrue(all(not fig.benchmark_data["series"] for fig in empty[-2:]))
+
+    @patch("benchmark_viewer.figure_html", return_value="<graph>")
+    def test_run_checkboxes_filter_plots_and_allow_restoring_runs(self, _):
+        excluded = run()
+        included = deepcopy(excluded)
+        included.name = "repeat"
+        with patch("benchmark_viewer.load_runs", return_value=([excluded, included], [])), \
+             patch("benchmark_viewer.comparison_plots", wraps=comparison_plots) as plots, \
+             patch("benchmark_viewer.timelines", wraps=timelines) as timeline:
+            query = {"listed_run": [excluded.name, included.name], "included_run": [included.name],
+                     "timeline": [excluded.name], "ymax_cpu": ["4"], "ymax_sweep": ["100"]}
+            html = page(Path("."), query, True)
+            self.assertIn('aria-label="Include example">', html)
+            self.assertIn('aria-label="Include repeat" checked>', html)
+            self.assertIn('name="ymax_cpu"', html)
+            self.assertIn('name="ymax_sweep"', html)
+            self.assertEqual(plots.call_args.args[0], [included])
+            self.assertEqual(plots.call_args.args[-1].ylimits["cpu"], (None, 4))
+            self.assertEqual(plots.call_args.args[-1].ylimits["sweep"], (None, 100))
+            self.assertEqual(timeline.call_args.args[:2], ([included], False))
+            query.pop("included_run")
+            empty = page(Path("."), query, True)
+            self.assertIn("No runs included for this selection.", empty)
+            self.assertEqual(empty.count('name="included_run"'), 2)
+            self.assertNotIn("<graph>", empty)
+            query["included_run"] = [excluded.name]
+            restored = page(Path("."), query, True)
+            self.assertIn('aria-label="Include example" checked>', restored)
+            self.assertEqual(plots.call_args.args[0], [excluded])
 
 
 if __name__ == '__main__':

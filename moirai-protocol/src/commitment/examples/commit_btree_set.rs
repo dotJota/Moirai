@@ -85,22 +85,11 @@ where
     const DISABLE_STABILIZE: bool = false;
 
     fn causal_stabilize(
-        frontier: &CausalFrontier,
-        stable: &Stable<Self>,
-        unstable: &U,
+        _: &CausalFrontier,
+        _: &Stable<Self>,
+        _: &U,
     ) -> Stabilization<Stable<Self>> {
-        let mut new_stable = stable.clone();
-
-        for tagged_op in NotSorted::<LwwPolicy>::linearize(unstable)
-            .filter(|tagged_op| frontier.contains(tagged_op.id()))
-        {
-            new_stable.apply(tagged_op.op());
-        }
-
-        Stabilization::Critical {
-            frontier: frontier.clone(),
-            stable: new_stable,
-        }
+        Stabilization::Regular
     }
 }
 

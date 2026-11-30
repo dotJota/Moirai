@@ -312,23 +312,59 @@ impl VoteLog {
     }
 
     pub fn prune(&mut self, frontier: &CausalFrontier) {
-        for (&replica, trace) in &mut self.causal_votes {
-            let through = frontier.seq_by_idx(replica);
-            trace.retain(|seq, _| *seq > through);
+        // Each trace is ordered by sequence. Remove its obsolete prefix,
+        // stopping as soon as the oldest remaining vote must be retained.
+        for (&origin, trace) in &mut self.causal_votes {
+            let through = frontier.seq_by_idx(origin);
+
+            while trace
+                .first_key_value()
+                .is_some_and(|(&seq, _)| seq <= through)
+            {
+                trace.pop_first();
+            }
         }
-        self.partial_leaders.retain(|key, candidate| {
-            let id = candidate.vertex.vote_origin();
-            let keep = id.seq() > frontier.seq_by_idx(id.id());
-            if !keep {
-                self.candidate_keys.remove(id);
-                for (origin, confirmed) in &candidate.support {
+
+        // candidate_keys is ordered by (origin, sequence), unlike
+        // partial_leaders, whose ordering serves checkpoint selection.
+        for r in 0..self.latest_votes.len() {
+            let origin = ReplicaIdx(r);
+            let through = frontier.seq_by_idx(origin);
+
+            if through == 0 {
+                continue;
+            }
+
+            let start = VoteOrigin::new(origin, 0);
+            let end = VoteOrigin::new(origin, through);
+
+            loop {
+                // End the immutable borrow before modifying the maps.
+                let obsolete = self
+                    .candidate_keys
+                    .range(start.clone()..=end.clone())
+                    .next()
+                    .map(|(id, &key)| (id.clone(), key));
+
+                let Some((id, key)) = obsolete else {
+                    break;
+                };
+
+                let candidate = self
+                    .partial_leaders
+                    .remove(&key)
+                    .expect("Missing indexed candidate");
+
+                self.candidate_keys.remove(&id);
+
+                // Only pending support has an entry in the waiting index.
+                for (support_origin, confirmed) in candidate.support {
                     if !confirmed {
-                        self.waiting[origin.0].remove(key);
+                        self.waiting[support_origin.0].remove(&key);
                     }
                 }
             }
-            keep
-        });
+        }
     }
 
     /// Deliberately select the predecessor in past(new_vertex), before its vote.

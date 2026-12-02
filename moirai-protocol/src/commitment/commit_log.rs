@@ -91,12 +91,10 @@ where
         for version in &ready {
             let frontier = CausalFrontier::from(version);
             self.child.stabilize(&frontier);
+            self.ab_protocol.ab_prune(version);
+            self.ab_protocol.ab_set_last_committed(version);
         }
 
-        if let Some(last) = ready.last() {
-            self.ab_protocol.ab_prune(last);
-            self.ab_protocol.ab_set_last_committed(last);
-        }
     }
 
     pub fn new(child: L, ab_protocol: A) -> Self {
